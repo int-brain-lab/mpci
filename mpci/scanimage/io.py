@@ -60,91 +60,40 @@ def patch_imaging_meta(meta: dict) -> dict:
     return meta
 
 
-def get_window_center(meta):
-    """Get the window offset from image center in mm.
+def get_circle_offset(
+    scanimage_meta: dict, dims: tuple[str, str] = ("X", "Y")
+) -> tuple[float, float]:
+    """Return the offset of ScanImage's display circle, which marks the craniotomy.
 
-    Previously this was not extracted in the reference stack metadata,
-    but can now be found in the centerMM.x and centerMM.y fields.
+    Read from `SI.hDisplay.circleOffset`. Like the circle's diameter, it is in µm, relative to
+    the scan center, so it gives the craniotomy center in plane2brain's "um_global".
 
-    Parameters
-    ----------
-    meta : dict
-        The metadata dictionary.
-
-    Returns
-    -------
-    numpy.array
-        The window center offset in mm (x, y).
-    """
-    try:
-        param = next(
-            x.split('=')[-1].strip() for x in meta['rawScanImageMeta']['Software'].split('\n')
-            if x.startswith('SI.hDisplay.circleOffset')
-        )
-        return np.fromiter(map(float, param[1:-1].split()), dtype=float) / 1e3  # μm -> mm
-    except StopIteration:
-        return np.array([0, 0], dtype=float)
-
-
-def get_px_per_um(meta):
-    """Get the reference image pixel density in pixels per μm.
+    Metadata without the circle, which includes everything acquired with ScanImage 2023, gives
+    (0, 0), i.e. the craniotomy is taken to be at the scan center.
 
     Parameters
     ----------
-    meta : dict
-        The metadata dictionary.
+    scanimage_meta : dict
+        ScanImage metadata, e.g. the `rawScanImageMeta` of the reference stack.
+    dims : tuple of str
+        Axis order of the returned values: ("X", "Y"), ScanImage's order and the default, or
+        ("Y", "X"), IBL's.
 
     Returns
     -------
-    numpy.array
-        The reference image pixel density in pixels (y, x) per μm
+    tuple of float
+        The offset of the circle in µm, ordered according to `dims`.
     """
-    if meta['rawScanImageMeta']['ResolutionUnit'].casefold() != 'centimeter':
-        raise NotImplementedError('Reference image resolution unit must be in centimeters')
-
-    yx_res = np.array([
-        meta['rawScanImageMeta']['YResolution'],
-        meta['rawScanImageMeta']['XResolution']
-    ])
-    return yx_res * 1e-4  # NB: these values are (y, x) in μm
-
-
-def get_window_px(meta):
-    """Get the window center and size in pixels.
-
-    Parameters
-    ----------
-    meta : dict
-        The metadata dictionary.
-
-    Returns
-    -------
-    numpy.array
-        The window center in pixels (y, x).
-    int
-        The window radius in pixels.
-    numpy.array
-        The reference image size in pixels (y, x).
-    """
-    diameter = next(
-        float(x.split('=')[-1].strip()) for x in meta['rawScanImageMeta']['Software'].split('\n')
-        if x.startswith('SI.hDisplay.circleDiameter')
-    )
-    offset = get_window_center(meta) * 1e3  # mm -> μm
-
-    si_rois = meta['rawScanImageMeta']['Artist']['RoiGroups']['imagingRoiGroup']['rois']
-    si_rois = list(filter(lambda x: x['enable'], si_rois))
-
-    # Get the pixel size in μm from the reference image metadata
-    px_per_um = get_px_per_um(meta)
-
-    # Get image size in pixels
-    # Scanfields comprise long, vertical rectangles tiled along the x-axis.
-    max_y = max(fov['scanfields']['pixelResolutionXY'][1] for fov in si_rois)
-    total_x = sum(fov['scanfields']['pixelResolutionXY'][0] for fov in si_rois)
-    image_size = np.array([max_y, total_x], dtype=int)  # (y, x) in pixels
-
-    diameter_px = diameter * px_per_um  # in pixels
-    radius_px = np.round(diameter_px / 2).astype(int)
-    center_px = np.round(np.flip(offset) * px_per_um).astype(int)  # (y, x) in pixels
-    return center_px, radius_px, image_size
+    prefix = "SI.hDisplay.circleOffset = "
+    lines = scanimage_meta["Software"].splitlines()
+    value = next((line[len(prefix) :] for line in lines if line.startswith(prefix)), None)
+    # NB: fallback to the scan center. ScanImage 2023 no longer writes the display circle, so
+    # its metadata has no `SI.hDisplay.circleOffset`. The offset is then taken to be (0, 0),
+    # which is what the rig's metadata extraction writes into `centerMM.x/y` in that case, and
+    # what this module's former `get_window_center` returned. Metadata without the circle is thus
+    # indistinguishable from a circle placed at the scan center.
+    if value is None:
+        return (0.0, 0.0)
+    # stored as a MATLAB row vector in ScanImage's (X, Y) order, e.g. "[300 -50]"
+    x, y = (float(element) for element in value.strip().strip("[]").split())
+    return (y, x) if dims == ("Y", "X") else (x, y)

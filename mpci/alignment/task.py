@@ -48,11 +48,7 @@ from mpci.loaders.local import (
     MesoscopeLocalDataLoader,
     find_file,
 )
-from mpci.scanimage.io import (
-    get_px_per_um,
-    get_window_center,
-)
-
+from mpci.scanimage.io import get_circle_offset
 
 from iblatlas.atlas import MRITorontoAtlas
 
@@ -409,12 +405,57 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             If no reference stack is found.
         """
         self._assert_reference_session("the reference session's reference stack")
-        if self.reference_data_loader.reference_stack.available():
-            _logger.debug(
-                "reference session's reference stack already local at %s",
-                self.reference_data_loader.reference_stack.path(),
-            )
-            return self.reference_data_loader.reference_stack.path()
+        return self._ensure_local_reference_collection_file(
+            self.reference_data_loader.reference_stack, "*referenceImage.stack*"
+        )
+
+    def ensure_local_reference_session_reference_stack_metadata(self) -> Path:
+        """Make the reference session's reference stack metadata readable, and return its path.
+
+        Off popeye the file is read where it lies. On popeye it is symlinked into the
+        quarantine mirror the loader reads from.
+
+        Returns
+        -------
+        pathlib.Path
+            Path the loader reads the `referenceImage.meta.json` from.
+
+        Raises
+        ------
+        ValueError
+            If the task was constructed without a reference session path.
+        FileNotFoundError
+            If no reference stack metadata is found.
+        """
+        self._assert_reference_session("the reference session's reference stack metadata")
+        return self._ensure_local_reference_collection_file(
+            self.reference_data_loader.reference_stack_metadata, "*referenceImage.meta*"
+        )
+
+    def _ensure_local_reference_collection_file(self, loader, pattern: str) -> Path:
+        """Make one file of the reference session's reference collection readable.
+
+        Parameters
+        ----------
+        loader : mpci.loaders.local.DataLoader
+            The loader of `reference_data_loader` that reads the file, e.g. its
+            `reference_stack`.
+        pattern : str
+            Glob pattern matching the file in the reference collection.
+
+        Returns
+        -------
+        pathlib.Path
+            Path the loader reads the file from.
+
+        Raises
+        ------
+        FileNotFoundError
+            If no file matching `pattern` is found.
+        """
+        if loader.available():
+            _logger.debug("reference session's %s already local at %s", pattern, loader.path())
+            return loader.path()
 
         source_folder = (
             self.data_handler.root_path
@@ -423,9 +464,9 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             / self.ref_session_path.session_path_short()
             / self.reference_data_loader.reference_collection
         )
-        _logger.debug("symlinking reference session's reference stack from %s", source_folder)
-        self._symlink_into_mirror(find_file(source_folder, "*referenceImage.stack*"))
-        return self.reference_data_loader.reference_stack.path()
+        _logger.debug("symlinking reference session's %s from %s", pattern, source_folder)
+        self._symlink_into_mirror(find_file(source_folder, pattern))
+        return loader.path()
 
     def ensure_local_reference_session_histology(self, clobber: bool = False) -> Path:
         """Make the reference session's histology readable, and return its path.
@@ -710,34 +751,35 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         meta = self.data_loader.raw_imaging_metadata.load()
         _logger.debug("loaded raw imaging metadata from %d file(s)", len(meta_files))
 
-        # load reference image metadata, if possible
-        if self.data_loader.reference_stack_metadata.available():
-            ref_image_meta = self.data_loader.reference_stack_metadata.load()
-
-        # When histology can be loaded, update the craniotomy center with the values
-        # read from the histology session - this creates the _resolved entries
-        if self.provenance is Provenance.HISTOLOGY:
-            _logger.info("Extracting histology MLAPDV datasets")
-
-            # Update the craniotomy center
-            if self.register_data:
-                ref_session_ref_image_mlapdv, _ = self.load_histology_mlapdv()
-                self.update_craniotomy_center(ref_image_meta, ref_session_ref_image_mlapdv)
-
-            # carry the informtion over from the reference session to this session
-            # update the individual meta files; the write happens once, further below, after
-            # the FOV locations have been added too
-            meta["centerMM"] = ref_image_meta["centerMM"]
-
-            # Add reference meta data to meta_files list for registration on alyx
-            meta_files.append(self.data_loader.reference_stack_metadata.path())
-
         # this encapsulates the entire alignment pipeline
         _logger.info("Running FOV alignment with corrections: %s", corrections)
         self.projection = self.align_FOVs(**corrections, debug=self.debug)
         _logger.info(
             "Alignment computed coordinates for %d FOV(s)", len(self.projection.plane.images)
         )
+
+        # a HISTOLOGY run records where the reference session's histology puts the craniotomy
+        # center. align_FOVs looks the center up itself, so nothing reads the record back
+        if self.provenance is Provenance.HISTOLOGY:
+            ref_image_meta = self.data_loader.reference_stack_metadata.load()
+            ref_img_histo_mlapdv, _ = self.load_histology_mlapdv()
+            center_mlap = self.get_craniotomy_center(ref_img_histo_mlapdv)
+            if self.write_outputs:
+                self.write_craniotomy_center(ref_image_meta, center_mlap)
+            # the center is the same for every session of the subject, so only the reference
+            # session, whose histology it is read from, writes it to Alyx
+            is_reference_session = (
+                self.ref_session_path.session_parts == self.session_path.session_parts
+            )
+            if self.register_data and is_reference_session:
+                self.register_craniotomy_center(center_mlap)
+
+            # carried over into this session's metadata, which is written once further below,
+            # after the FOV locations have been added too
+            meta["centerMM"] = ref_image_meta["centerMM"]
+
+            # Add reference meta data to meta_files list for registration on alyx
+            meta_files.append(self.data_loader.reference_stack_metadata.path())
 
         # the metadata of the first imaging bout stands in for all of them, which only holds
         # if the scanimage content needed here is consistent across the files
@@ -892,6 +934,55 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         ref_img_histo_mlapdv[missing] = np.nan
         _logger.debug("resolved histology MLAPDV grid with shape %s", ref_img_histo_mlapdv.shape)
         return ref_img_histo_mlapdv, ccf_idx
+
+    def get_craniotomy_center(self, ref_img_histo_mlapdv: np.ndarray) -> np.ndarray:
+        """Look up the craniotomy center in the reference session's histology.
+
+        The craniotomy is marked in ScanImage with a circle, whose offset from the scan center
+        is stored in the metadata. The reference session's circle is converted to a pixel of
+        its reference image, through the same coordinate system that places every FOV pixel,
+        and the histology is read at that pixel, without smoothing.
+
+        The center is a property of the craniotomy, not of a session, so every session of a
+        subject gets the same value.
+
+        Parameters
+        ----------
+        ref_img_histo_mlapdv : numpy.ndarray
+            Array with shape (h, w, 3) holding the (ml, ap, dv) coordinates in μm of each
+            pixel of the reference session's reference image, from `load_histology_mlapdv`.
+
+        Returns
+        -------
+        numpy.ndarray
+            The (ml, ap) coordinates in μm of the craniotomy center.
+        """
+        self.ensure_local_reference_session_reference_stack_metadata()
+        ref_meta = self.reference_data_loader.reference_stack_metadata.load()
+        dims = IBL_MESOSCOPE_DEFINITIONS["scanimage_dimensions"]
+
+        # the histology holds one value per pixel of the reference session's reference image,
+        # so its shape is that image's size
+        ref_image = reference_image_tools.create_reference_image(
+            ref_meta["rawScanImageMeta"], np.array(ref_img_histo_mlapdv.shape[:2]), dims=dims
+        )
+        circle_um = np.array(get_circle_offset(ref_meta["rawScanImageMeta"], dims=dims))
+        circle_px = ref_image.coordinate_systems.transform(
+            circle_um[np.newaxis, :], "um_global", "pixel"
+        )[0]
+        row, col = np.round(circle_px).astype(int)
+        center_mlap = ref_img_histo_mlapdv[row, col, :2]
+
+        _logger.info(
+            "Craniotomy center at pixel (%d, %d): target (%.3f, %.3f) mm, histology (%.3f,"
+            " %.3f) mm",
+            row,
+            col,
+            ref_meta["centerMM"]["ML"],
+            ref_meta["centerMM"]["AP"],
+            *(center_mlap / 1e3),
+        )
+        return center_mlap
 
     @staticmethod
     def coarsen_image(image: Image, n_px: int = 16) -> Image:
@@ -1104,6 +1195,93 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                 json.dump(params, fp, indent=4)
 
         return ref_transform  # the output signature might still change
+
+    def get_fov_map(self, raw_imaging_meta: dict) -> pd.DataFrame:
+        """Map this session's FOVs onto the ScanImage Roi and slice each was imaged at.
+
+        Parameters
+        ----------
+        raw_imaging_meta : dict
+            Contents of `_ibl_rawImagingData.meta.json`.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per FOV, in the order of the IBL FOV numbering, with the columns "index"
+            (image id), "z" (raw ScanImage z in µm), "uuid" (ScanImage Roi uuid) and
+            "fov_name" (e.g. 'FOV_00').
+        """
+        fov_map = get_image_map(raw_imaging_meta["rawScanImageMeta"])
+        fov_map["fov_name"] = [f"FOV_{i:02}" for i in fov_map["index"]]
+        return fov_map
+
+    def update_metadata_locations(
+        self,
+        meta: dict,
+        mean_images_mlapdv: dict[str, np.ndarray],
+        mean_images_ids: dict[str, np.ndarray],
+    ) -> None:
+        """Add this run's FOV corner and center locations to the raw imaging metadata.
+
+        Modifies `meta` in place, adding to each of its FOVs the MLAPDV coordinates and the
+        Allen atlas brain location IDs of that FOV's four corners and its center. Both are
+        filed under the current provenance, so that a HISTOLOGY and an ESTIMATE run can put
+        their locations side by side in one file rather than overwriting one another.
+
+        This is what `register_fovs` reads the FOV corners off, and what the caller writes back
+        to `_ibl_rawImagingData.meta.json`.
+
+        Parameters
+        ----------
+        meta : dict
+            Contents of `_ibl_rawImagingData.meta.json`. Modified in place; nothing is
+            returned, as the caller already holds the dict that is updated.
+        mean_images_mlapdv : dict of str to numpy.ndarray
+            Per FOV UUID, the (ml, ap, dv) coordinates in μm of every pixel of that FOV's mean
+            image, with shape (h, w, 3).
+        mean_images_ids : dict of str to numpy.ndarray
+            Per FOV UUID, the Allen atlas brain location ID of every pixel of that FOV's mean
+            image, with shape (h, w).
+
+        Raises
+        ------
+        ValueError
+            If a FOV UUID is not found in the metadata, or is found more than once.
+        """
+        provenance = self.provenance.name.lower()
+        fov_map = self.get_fov_map(meta)
+        for fov_name, mlapdv in mean_images_mlapdv.items():
+            ids = mean_images_ids[fov_name]
+
+            # not pretty but should be robust
+            ix = fov_map.set_index("fov_name").loc[fov_name, "index"]
+            fov = meta["FOV"][ix]
+
+            # the locations go under the current provenance, so their dict has to exist first.
+            # `setdefault` keeps a rerun additive: assigning `{}` would drop the other
+            # provenance's entries, which come back from disk with the metadata every run.
+            fov.setdefault("MLAPDV", {})
+            fov.setdefault("brainLocationIds", {})
+
+            # NB: indexed as two scalars rather than by an unpacked tuple, as the latter is
+            # syntax this project's minimum python, 3.10, does not have
+            center_row = round(mlapdv.shape[0] / 2) - 1
+            center_column = round(mlapdv.shape[1] / 2) - 1
+            fov["MLAPDV"][provenance] = {
+                "topLeft": mlapdv[0, 0, :].tolist(),
+                "topRight": mlapdv[0, -1, :].tolist(),
+                "bottomLeft": mlapdv[-1, 0, :].tolist(),
+                "bottomRight": mlapdv[-1, -1, :].tolist(),
+                "center": mlapdv[center_row, center_column, :].tolist(),
+            }
+            fov["brainLocationIds"][provenance] = {
+                "topLeft": int(ids[0, 0]),
+                "topRight": int(ids[0, -1]),
+                "bottomLeft": int(ids[-1, 0]),
+                "bottomRight": int(ids[-1, -1]),
+                "center": int(ids[center_row, center_column]),
+            }
+            _logger.debug("%s: %s locations added to the metadata", fov_name, provenance)
 
     #
     # ########  #### ########  ######## ##       #### ##    ## ########
@@ -1365,10 +1543,15 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             rotation_degrees=IBL_MESOSCOPE_DEFINITIONS["scanner_orientation"]["rotation"],
             invert_axis=IBL_MESOSCOPE_DEFINITIONS["scanner_orientation"]["invert_axis"],
         )
-        # get the center of the craniotomy from the metadata in mlapdv
-        craniotomy_center = reference_image_tools.load_reference_points_from_meta(ref_img_meta)
-        suffix = "_resolved" if use_histology else ""
-        center_mlapdv = atlas.get_dv_for_mlap(craniotomy_center[f"mlap{suffix}"][np.newaxis, :])[0]
+        # the center of the craniotomy: where the reference session's histology puts it, or
+        # without histology the surgical target from the metadata
+        if use_histology:
+            center_mlap = self.get_craniotomy_center(ref_img_histo_mlapdv)
+        else:
+            center_mlap = reference_image_tools.load_reference_points_from_meta(ref_img_meta)[
+                "mlap"
+            ]
+        center_mlapdv = atlas.get_dv_for_mlap(center_mlap[np.newaxis, :])[0]
         # and get the brain normal
         brain_normal = atlas.get_plane_at_point_mlap(*center_mlapdv[:-1]).normal
         # updating the brain normal on alyx
@@ -1377,7 +1560,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
 
         # on a per session basis, the user marks the center of the craniotomy center
         # in scanimage with a circle (in the reference image)
-        craniotomy_center_um = reference_image_tools.get_circle_offset(
+        craniotomy_center_um = get_circle_offset(
             ref_img_meta["rawScanImageMeta"],
             dims=IBL_MESOSCOPE_DEFINITIONS["scanimage_dimensions"],
         )
@@ -1481,6 +1664,46 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         return projection
 
     #
+    #  #######  ##     ## ######## ########  ##     ## ########
+    # ##     ## ##     ##    ##    ##     ## ##     ##    ##
+    # ##     ## ##     ##    ##    ##     ## ##     ##    ##
+    # ##     ## ##     ##    ##    ########  ##     ##    ##
+    # ##     ## ##     ##    ##    ##        ##     ##    ##
+    # ##     ## ##     ##    ##    ##        ##     ##    ##
+    #  #######   #######     ##    ##         #######     ##
+    #
+
+    def write_craniotomy_center(self, ref_image_meta: dict, center_mlap: np.ndarray) -> Path:
+        """Record the craniotomy center in this session's reference stack metadata.
+
+        It is stored as `centerMM.ML_resolved` and `centerMM.AP_resolved`, in mm. Nothing in
+        this task reads it back. The file it overwrites is backed up first when `backup` is
+        set.
+
+        Parameters
+        ----------
+        ref_image_meta : dict
+            Contents of this session's `referenceImage.meta.json`, updated in place.
+        center_mlap : numpy.ndarray
+            The (ml, ap) coordinates in μm of the craniotomy center, from
+            `get_craniotomy_center`.
+
+        Returns
+        -------
+        pathlib.Path
+            The metadata file written.
+        """
+        ref_image_meta["centerMM"]["ML_resolved"] = float(center_mlap[0] / 1e3)
+        ref_image_meta["centerMM"]["AP_resolved"] = float(center_mlap[1] / 1e3)
+        meta_path = self.data_loader.reference_stack_metadata.path()
+        if meta_path.exists() and self.backup:
+            self.backup_file(meta_path)
+        with open(meta_path, "w") as f:
+            json.dump(ref_image_meta, f)
+        _logger.info("wrote the craniotomy center to %s", meta_path)
+        return meta_path
+
+    #
     #    ###    ##       ##    ## ##     ##
     #   ## ##   ##        ##  ##   ##   ##
     #  ##   ##  ##         ####     ## ##
@@ -1490,94 +1713,40 @@ class MesoscopeFOVAlignment(MesoscopeTask):
     # ##     ## ########    ##    ##     ##
     #
 
-    # TODO this function should be logically split into two - one function that retrieves the
-    # center value from the ref_session_ref_stack_mlapdv array, and one function that takes
-    # the extracted values and takes care of writing it in the correct locations in the metadata
-    def update_craniotomy_center(
-        self,
-        ref_image_meta: dict,
-        ref_session_ref_stack_mlapdv: np.ndarray,
-    ) -> np.ndarray:
-        """Update subject JSON with atlas-aligned craniotomy coordinates.
+    def register_craniotomy_center(self, center_mlap: np.ndarray) -> dict:
+        """Record the craniotomy center in the subject JSON on Alyx.
+
+        It is stored as `center_resolved` of the subject's craniotomy, in mm.
 
         Parameters
         ----------
-        ref_image_meta : dict
-            Contents of this session's `referenceImage.meta.json`; updated in place with the
-            resolved ML/AP center, and written back to disk when `write_outputs` is set. The
-            file it overwrites is backed up first when `backup` is set.
-        ref_session_ref_stack_mlapdv : numpy.ndarray
-            Array with shape (h, w, 3) holding the (ml, ap, dv) coordinates in μm of each
-            pixel of the reference session's reference image.
+        center_mlap : numpy.ndarray
+            The (ml, ap) coordinates in μm of the craniotomy center, from
+            `get_craniotomy_center`.
 
         Returns
         -------
-        numpy.ndarray
-            The resolved (ml, ap, dv) coordinates, in mm, of the craniotomy center.
+        dict
+            The updated subject JSON.
 
-        Notes
-        -----
-        The subject JSON is only updated when `register_data` is set and this session is the
-        reference session, i.e. the one whose reference stack was aligned to histology.
+        Raises
+        ------
+        NotImplementedError
+            If the subject has more than one craniotomy.
         """
-        assert not self.one.offline
-        # Get the pixel coordinates of the craniotomy center in the reference image
-        px_per_um = get_px_per_um(ref_image_meta)
-        um_per_px = 1 / px_per_um
-
-        ref_stack_n_px = np.array(ref_session_ref_stack_mlapdv.shape[:2])  # in (y, x)
-        craniotomy_center_offset = np.flip(
-            get_window_center(ref_image_meta) * 1e3
-        )  # (y, x) center offset mm -> μm
-
-        image_center_px = ref_stack_n_px / 2
-        # TODO Verify whether offset is added or subtracted
-        #  empirically, it seems to be added looking at SP037/2023-02-20/001
-        craniotomy_pixel = image_center_px + (craniotomy_center_offset / um_per_px)
-        craniotomy_pixel = np.round(craniotomy_pixel).astype(int)  # convert to pixel coordinates
-        _logger.debug("Craniotomy pixel coordinates: (%d, %d)", *craniotomy_pixel)
-
-        # This doesn't work in python 3.10, numpy 2.24
-        # craniotomy_resolved = referenceImage['mlapdv'][craniotomy_pixel] / 1e3  # py 3.11
-        # ML AP DV, μm -> mm
-        craniotomy_resolved = (
-            ref_session_ref_stack_mlapdv[craniotomy_pixel[0], craniotomy_pixel[1]] / 1e3
-        )
-
-        # Update metadata
-        ref_image_meta["centerMM"]["ML_resolved"] = craniotomy_resolved[0]
-        ref_image_meta["centerMM"]["AP_resolved"] = craniotomy_resolved[1]
-        meta_path = self.data_loader.reference_stack_metadata.path()
-        if self.write_outputs:
-            if meta_path.exists() and self.backup:
-                self.backup_file(meta_path)
-            with open(meta_path, "w") as f:
-                json.dump(ref_image_meta, f)
-
         subject = self.session_path.subject
         subject_json = self.one.alyx.rest("subjects", "read", id=subject)["json"]
-        # TODO Assert only one craniotomy key
         if sum(k.startswith("craniotomy_") for k in subject_json.keys()) > 1:
             raise NotImplementedError("Multiple craniotomies found")
-        data = {"craniotomy_00": subject_json["craniotomy_00"].copy()}
-        data["craniotomy_00"]["center_resolved"] = np.round(craniotomy_resolved[:2], 3).tolist()
-
-        # Update the subject JSON if processing the reference session
-        # i.e. the session with the histology-aligned reference stack
-        if self.register_data:
-            if self.ref_session_path and (
-                self.ref_session_path.session_parts == self.session_path.session_parts
-            ):
-                _logger.info("Updating craniotomy center in subject JSON for %s", subject)
-                self.one.alyx.json_field_update("subjects", subject, data=data)
-
-        _logger.info(
-            "Craniotomy target: (%.2f, %.2f), actual: (%.2f, %.2f), difference: (%.2f, %.2f)",
-            *subject_json["craniotomy_00"]["center"],
-            *data["craniotomy_00"]["center_resolved"],
-            *np.array(subject_json["craniotomy_00"]["center"]) - craniotomy_resolved[:2],
-        )
-        return craniotomy_resolved
+        # json_field_update replaces whole top level keys, so the entry is sent complete
+        data = {
+            "craniotomy_00": {
+                **subject_json["craniotomy_00"],
+                "center_resolved": np.round(center_mlap / 1e3, 3).tolist(),
+            }
+        }
+        _logger.info("Updating craniotomy center in subject JSON for %s", subject)
+        return self.one.alyx.json_field_update("subjects", subject, data=data)
 
     def register_brain_normal(self, meta: dict, normal_vector: np.ndarray) -> dict | None:
         """Register the brain surface normal at the craniotomy center in the surgery JSON.
@@ -1625,93 +1794,6 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         if self.register_data:
             surgery["json"] = self.one.alyx.json_field_update("subjects", subject, data=data)
         return surgery
-
-    def get_fov_map(self, raw_imaging_meta: dict) -> pd.DataFrame:
-        """Map this session's FOVs onto the ScanImage Roi and slice each was imaged at.
-
-        Parameters
-        ----------
-        raw_imaging_meta : dict
-            Contents of `_ibl_rawImagingData.meta.json`.
-
-        Returns
-        -------
-        pandas.DataFrame
-            One row per FOV, in the order of the IBL FOV numbering, with the columns "index"
-            (image id), "z" (raw ScanImage z in µm), "uuid" (ScanImage Roi uuid) and
-            "fov_name" (e.g. 'FOV_00').
-        """
-        fov_map = get_image_map(raw_imaging_meta["rawScanImageMeta"])
-        fov_map["fov_name"] = [f"FOV_{i:02}" for i in fov_map["index"]]
-        return fov_map
-
-    def update_metadata_locations(
-        self,
-        meta: dict,
-        mean_images_mlapdv: dict[str, np.ndarray],
-        mean_images_ids: dict[str, np.ndarray],
-    ) -> None:
-        """Add this run's FOV corner and center locations to the raw imaging metadata.
-
-        Modifies `meta` in place, adding to each of its FOVs the MLAPDV coordinates and the
-        Allen atlas brain location IDs of that FOV's four corners and its center. Both are
-        filed under the current provenance, so that a HISTOLOGY and an ESTIMATE run can put
-        their locations side by side in one file rather than overwriting one another.
-
-        This is what `register_fovs` reads the FOV corners off, and what the caller writes back
-        to `_ibl_rawImagingData.meta.json`.
-
-        Parameters
-        ----------
-        meta : dict
-            Contents of `_ibl_rawImagingData.meta.json`. Modified in place; nothing is
-            returned, as the caller already holds the dict that is updated.
-        mean_images_mlapdv : dict of str to numpy.ndarray
-            Per FOV UUID, the (ml, ap, dv) coordinates in μm of every pixel of that FOV's mean
-            image, with shape (h, w, 3).
-        mean_images_ids : dict of str to numpy.ndarray
-            Per FOV UUID, the Allen atlas brain location ID of every pixel of that FOV's mean
-            image, with shape (h, w).
-
-        Raises
-        ------
-        ValueError
-            If a FOV UUID is not found in the metadata, or is found more than once.
-        """
-        provenance = self.provenance.name.lower()
-        fov_map = self.get_fov_map(meta)
-        for fov_name, mlapdv in mean_images_mlapdv.items():
-            ids = mean_images_ids[fov_name]
-
-            # not pretty but should be robust
-            ix = fov_map.set_index("fov_name").loc[fov_name, "index"]
-            fov = meta["FOV"][ix]
-
-            # the locations go under the current provenance, so their dict has to exist first.
-            # `setdefault` keeps a rerun additive: assigning `{}` would drop the other
-            # provenance's entries, which come back from disk with the metadata every run.
-            fov.setdefault("MLAPDV", {})
-            fov.setdefault("brainLocationIds", {})
-
-            # NB: indexed as two scalars rather than by an unpacked tuple, as the latter is
-            # syntax this project's minimum python, 3.10, does not have
-            center_row = round(mlapdv.shape[0] / 2) - 1
-            center_column = round(mlapdv.shape[1] / 2) - 1
-            fov["MLAPDV"][provenance] = {
-                "topLeft": mlapdv[0, 0, :].tolist(),
-                "topRight": mlapdv[0, -1, :].tolist(),
-                "bottomLeft": mlapdv[-1, 0, :].tolist(),
-                "bottomRight": mlapdv[-1, -1, :].tolist(),
-                "center": mlapdv[center_row, center_column, :].tolist(),
-            }
-            fov["brainLocationIds"][provenance] = {
-                "topLeft": int(ids[0, 0]),
-                "topRight": int(ids[0, -1]),
-                "bottomLeft": int(ids[-1, 0]),
-                "bottomRight": int(ids[-1, -1]),
-                "center": int(ids[center_row, center_column]),
-            }
-            _logger.debug("%s: %s locations added to the metadata", fov_name, provenance)
 
     def delete_registered_fovs(self):
         """Delete this session's FOVs of the current provenance from Alyx.

@@ -38,6 +38,10 @@ def infer_ref_stack_virtual_corner(
     """
     # get the corner of the reference stack in ref space
     stripes = ref_img_scanimage_meta["Artist"]["RoiGroups"]["imagingRoiGroup"]["rois"]
+    # Matlab's jsonencode writes a struct array with a single element as an object rather than
+    # a list, so a reference stack acquired as a single Roi has its Roi stored as a dict
+    if isinstance(stripes, dict):
+        stripes = [stripes]
 
     topleft_corners = []
     bottomright_corners = []
@@ -113,8 +117,8 @@ def load_reference_points_from_meta(
     -------
     dict
         The center of the craniotomy in ML/AP ("mlap", µm), in ScanImage xy ("xy", mm) and in
-        optical degrees ("deg"). Once a HISTOLOGY run has written the histology-resolved center,
-        also that in ML/AP ("mlap_resolved", µm).
+        optical degrees ("deg"). This is the surgical target. The histology-resolved center a
+        HISTOLOGY run records in the metadata is not read.
     """
     center_mm = ref_img_meta["centerMM"]
     # in our case the known point is the center of the craniotomy
@@ -123,40 +127,4 @@ def load_reference_points_from_meta(
         "xy": np.array([center_mm[key] for key in ["x", "y"]]),
         "deg": np.array([ref_img_meta["centerDeg"][key] for key in ["x", "y"]]),
     }
-    # the histology-resolved center only exists once a HISTOLOGY run has written it
-    if "ML_resolved" in center_mm and "AP_resolved" in center_mm:
-        ref_point["mlap_resolved"] = np.array(
-            [center_mm[key] * 1e3 for key in ["ML_resolved", "AP_resolved"]]
-        )
     return ref_point
-
-
-def get_circle_offset(
-    scanimage_meta: dict,
-    dims: tuple[str, str] = ("X", "Y"),
-) -> tuple[float, float]:
-    """Return the offset of ScanImage's display circle, which marks the craniotomy.
-
-    Read from `SI.hDisplay.circleOffset`. Like the circle's diameter, it is in µm, relative
-    to the scan center, so it gives the craniotomy center in "um_global".
-
-    Parameters
-    ----------
-    scanimage_meta : dict
-        ScanImage metadata, e.g. of the reference stack.
-    dims : tuple of str
-        Axis order of the returned values, ("X", "Y") or ("Y", "X").
-
-    Returns
-    -------
-    tuple of float
-        The offset of the circle in µm, ordered according to `dims`.
-    """
-    software_values = scanimage._get_software_values(scanimage_meta)
-    # stored as a MATLAB row vector in ScanImage's (X, Y) order
-    circle_offset = scanimage._parse_matlab_numeric(
-        software_values["SI.hDisplay.circleOffset"]
-    ).flatten()
-    if dims == ("Y", "X"):
-        circle_offset = circle_offset[::-1]
-    return tuple(float(value) for value in circle_offset)

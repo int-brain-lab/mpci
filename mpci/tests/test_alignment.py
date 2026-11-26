@@ -35,6 +35,7 @@ from one.alf.path import ALFPath
 from one.api import ONE
 from skimage.transform import EuclideanTransform
 
+from mpci.alignment import reference_image_tools
 from mpci.alignment.task import MesoscopeFOVAlignment
 from mpci.alyx.tasks import Provenance
 from mpci.loaders.local import HistologyLoader
@@ -131,6 +132,83 @@ def histology_mlapdv() -> np.ndarray:
         indexing="ij",
     )
     return np.dstack([2000.0 + rows * 0.5, -1500.0 - columns * 0.5, np.full_like(rows, -300.0)])
+
+
+def reference_meta_path(session_path: Path) -> Path:
+    """Return the path of a fixture session's reference stack metadata.
+
+    Parameters
+    ----------
+    session_path : pathlib.Path
+        Session written by `write_session_fixture`.
+
+    Returns
+    -------
+    pathlib.Path
+        Path of its `referenceImage.meta.json`.
+    """
+    return session_path / "raw_imaging_data_00" / "reference" / "referenceImage.meta.json"
+
+
+def place_craniotomy_circle(session_path: Path, pixel: tuple[int, int]) -> None:
+    """Move ScanImage's craniotomy circle of a fixture session onto a reference image pixel.
+
+    Parameters
+    ----------
+    session_path : pathlib.Path
+        Session written by `write_session_fixture`, whose reference stack metadata is rewritten.
+    pixel : tuple of int
+        (row, column) of the reference image the circle is centered on.
+    """
+    path = reference_meta_path(session_path)
+    meta = json.loads(path.read_text())
+    ref_image = reference_image_tools.create_reference_image(
+        meta["rawScanImageMeta"], np.array(REF_STACK_SHAPE[1:]), dims=("Y", "X")
+    )
+    y, x = ref_image.coordinate_systems.transform(
+        np.array([pixel], dtype=float), "pixel", "um_global"
+    )[0]
+    # ScanImage stores the offset in µm from the scan center, in (X, Y) order
+    software = meta["rawScanImageMeta"]["Software"]
+    old = "SI.hDisplay.circleOffset = [0 0]"
+    assert software.count(old) == 1, "the fixture's circle offset is not where it was"
+    meta["rawScanImageMeta"]["Software"] = software.replace(
+        old, f"SI.hDisplay.circleOffset = [{float(x)!r} {float(y)!r}]"
+    )
+    path.write_text(json.dumps(meta))
+
+
+def drop_cached_center(session_path: Path) -> None:
+    """Remove the craniotomy center an earlier run cached in a fixture session's metadata.
+
+    Parameters
+    ----------
+    session_path : pathlib.Path
+        Session written by `write_session_fixture`, whose reference stack metadata is rewritten.
+    """
+    path = reference_meta_path(session_path)
+    meta = json.loads(path.read_text())
+    for key in ("ML_resolved", "AP_resolved"):
+        del meta["centerMM"][key]
+    path.write_text(json.dumps(meta))
+
+
+def fake_projection() -> mock.Mock:
+    """Build a stand-in for the projection `align_FOVs` returns.
+
+    Returns
+    -------
+    unittest.mock.Mock
+        Holds a square image and its 'in_brain' coordinates for every FOV index. Pixel i is at
+        (i, i, i), so every corner `_run` reads off is its own flat index.
+    """
+    n_pixels = N_PX_PER_FOV**2
+    in_brain = np.tile(np.arange(n_pixels)[:, None], (1, 3)).astype(float)
+    images = [mock.Mock(size_px=np.array([N_PX_PER_FOV, N_PX_PER_FOV])) for _ in range(N_FOV)]
+    return mock.Mock(
+        plane=mock.Mock(images=images),
+        coordinates={"in_brain": {i: in_brain for i in range(N_FOV)}},
+    )
 
 
 # MLAPDV corner coordinates of a FOV in μm, as register_fovs expects them in the metadata
@@ -786,17 +864,12 @@ class TestProcessing(AlignmentTestCase):
     def test_run_estimate(self):
         """Test the full task for an ESTIMATE run, i.e. without histology available."""
         task = self.make_task(write_outputs=True, register_data=True)
-        n_pixels = N_PX_PER_FOV**2
-        fovs_coordinates = {
-            fov_uuid: {"mlapdv": np.tile(np.arange(n_pixels)[:, None], (1, 3)).astype(float)}
-            for fov_uuid in FOV_UUIDS
-        }
 
         self.atlas.get_labels.return_value = np.ones((N_PX_PER_FOV, N_PX_PER_FOV), dtype=int)
         corrections = {"use_histology": False, "lateral_correct": True, "tilt_correct": True}
         with (
             mock.patch.object(task, "infer_possible_corrections", return_value=corrections),
-            mock.patch.object(task, "align_FOVs", return_value=fovs_coordinates) as align_mock,
+            mock.patch.object(task, "align_FOVs", return_value=fake_projection()) as align_mock,
         ):
             outputs = task._run()
 
@@ -814,11 +887,6 @@ class TestProcessing(AlignmentTestCase):
     def test_run_histology(self):
         """Test the full task for a HISTOLOGY run, i.e. with the histology resolved."""
         task = self.make_task(write_outputs=True, register_data=False)
-        n_pixels = N_PX_PER_FOV**2
-        fovs_coordinates = {
-            fov_uuid: {"mlapdv": np.tile(np.arange(n_pixels)[:, None], (1, 3)).astype(float)}
-            for fov_uuid in FOV_UUIDS
-        }
 
         self.atlas.get_labels.return_value = np.ones((N_PX_PER_FOV, N_PX_PER_FOV), dtype=int)
         corrections = {"use_histology": True, "lateral_correct": True, "tilt_correct": True}
@@ -827,7 +895,7 @@ class TestProcessing(AlignmentTestCase):
             mock.patch.object(
                 task, "load_histology_mlapdv", return_value=(histology_mlapdv(), None)
             ),
-            mock.patch.object(task, "align_FOVs", return_value=fovs_coordinates) as align_mock,
+            mock.patch.object(task, "align_FOVs", return_value=fake_projection()) as align_mock,
         ):
             _ = task._run()
 
@@ -851,7 +919,7 @@ class TestProcessing(AlignmentTestCase):
         path = self.session_path / "raw_imaging_data_00" / "_ibl_rawImagingData.meta.json"
         return json.loads(path.read_text())
 
-    def run_for_metadata(self, use_histology: bool, **kwargs) -> None:
+    def run_for_metadata(self, use_histology: bool, **kwargs) -> MesoscopeFOVAlignment:
         """Run the task far enough to have it update and write the metadata.
 
         Only the alignment itself is stubbed out, so that what reaches the metadata is what
@@ -863,14 +931,13 @@ class TestProcessing(AlignmentTestCase):
             Whether the run resolves the histology, which decides its provenance.
         **kwargs : dict
             Keyword arguments overriding the defaults passed to `MesoscopeFOVAlignment`.
+
+        Returns
+        -------
+        MesoscopeFOVAlignment
+            The task after its run.
         """
         task = self.make_task(**{"write_outputs": True, "register_data": False} | kwargs)
-        n_pixels = N_PX_PER_FOV**2
-        # pixel i gets coordinates (i, i, i), so every corner below is its own flat index
-        fovs_coordinates = {
-            fov_uuid: {"mlapdv": np.tile(np.arange(n_pixels)[:, None], (1, 3)).astype(float)}
-            for fov_uuid in FOV_UUIDS
-        }
         self.atlas.get_labels.return_value = np.ones((N_PX_PER_FOV, N_PX_PER_FOV), dtype=int)
         corrections = {
             "use_histology": use_histology,
@@ -882,9 +949,10 @@ class TestProcessing(AlignmentTestCase):
             mock.patch.object(
                 task, "load_histology_mlapdv", return_value=(histology_mlapdv(), None)
             ),
-            mock.patch.object(task, "align_FOVs", return_value=fovs_coordinates),
+            mock.patch.object(task, "align_FOVs", return_value=fake_projection()),
         ):
             task._run()
+        return task
 
     def test_run_writes_the_updated_metadata(self):
         """Test that the FOV locations the run adds to the metadata reach the file on disk.
@@ -940,50 +1008,156 @@ class TestProcessing(AlignmentTestCase):
 
         self.assertEqual(before, self.metadata_on_disk())
 
+    def test_run_records_the_craniotomy_center_without_a_cache(self):
+        """Test that a HISTOLOGY run records the center it finds in the histology.
+
+        Neither session's metadata holds a center cached by an earlier run, which used to stop
+        a HISTOLOGY run.
+        """
+        for session_path in (self.session_path, self.ref_session_path):
+            drop_cached_center(session_path)
+        place_craniotomy_circle(self.ref_session_path, (1000, 20))
+
+        self.run_for_metadata(use_histology=True)
+
+        expected_mm = histology_mlapdv()[1000, 20, :2] / 1e3
+        recorded = json.loads(reference_meta_path(self.session_path).read_text())["centerMM"]
+        np.testing.assert_array_equal(
+            expected_mm, [recorded["ML_resolved"], recorded["AP_resolved"]]
+        )
+        # carried over into this session's raw imaging metadata
+        carried = self.metadata_on_disk()["centerMM"]
+        np.testing.assert_array_equal(
+            expected_mm, [carried["ML_resolved"], carried["AP_resolved"]]
+        )
+        # the reference session's metadata is only read
+        reference = json.loads(reference_meta_path(self.ref_session_path).read_text())
+        self.assertNotIn("ML_resolved", reference["centerMM"])
+
+    def test_run_leaves_the_reference_metadata_alone_without_write_outputs(self):
+        """Test that a HISTOLOGY run without `write_outputs` doesn't record the center."""
+        before = reference_meta_path(self.session_path).read_text()
+
+        self.run_for_metadata(use_histology=True, write_outputs=False)
+
+        self.assertEqual(before, reference_meta_path(self.session_path).read_text())
+
+    def test_run_registers_the_craniotomy_center(self):
+        """Test that only the reference session, and only with `register_data`, writes to Alyx."""
+        cases = [
+            # (reference session, register_data, whether the center is registered)
+            (self.session_path, True, True),
+            (self.ref_session_path, True, False),
+            (self.session_path, False, False),
+        ]
+        for reference_session_path, register_data, registered in cases:
+            with (
+                self.subTest(
+                    reference_session=reference_session_path.parent.name,
+                    register_data=register_data,
+                ),
+                mock.patch.object(
+                    MesoscopeFOVAlignment, "register_craniotomy_center"
+                ) as register_mock,
+                mock.patch.object(MesoscopeFOVAlignment, "register_fovs"),
+            ):
+                self.run_for_metadata(
+                    use_histology=True,
+                    register_data=register_data,
+                    reference_session_path=reference_session_path,
+                )
+                self.assertEqual(registered, register_mock.called)
+
+
+class TestCraniotomyCenter(AlignmentTestCase):
+    """Tests for looking up the craniotomy center in the histology, and for recording it."""
+
+    # off the image center and off the diagonal, so that an image-center assumption or swapped
+    # axes would land somewhere else
+    PIXEL = (1000, 20)
+
+    def test_get_craniotomy_center(self):
+        """Test that the center is the histology at the reference session's circle."""
+        place_craniotomy_circle(self.ref_session_path, self.PIXEL)
+        # this session's circle marks another pixel, which is ignored
+        place_craniotomy_circle(self.session_path, (3000, 60))
+        task = self.make_task()
+        histology = histology_mlapdv()
+
+        center = task.get_craniotomy_center(histology)
+
+        np.testing.assert_array_equal(histology[self.PIXEL][:2], center)
+
+    def test_write_craniotomy_center(self):
+        """Test that the center is written to the metadata in mm, keeping everything else."""
+        task = self.make_task(write_outputs=True)
+        ref_image_meta = task.data_loader.reference_stack_metadata.load()
+
+        path = task.write_craniotomy_center(ref_image_meta, np.array([2400.0, -1700.0]))
+
+        written = json.loads(path.read_text())
+        self.assertEqual(reference_meta_path(self.session_path), path)
+        self.assertEqual(2.4, written["centerMM"]["ML_resolved"])
+        self.assertEqual(-1.7, written["centerMM"]["AP_resolved"])
+        expected = reference_stack_metadata()
+        expected["centerMM"] |= {"ML_resolved": 2.4, "AP_resolved": -1.7}
+        self.assertEqual(expected, written)
+
+    def test_register_craniotomy_center(self):
+        """Test that the center is added to the subject's craniotomy, keeping its other keys."""
+        task = self.make_task(register_data=True)
+        craniotomy = {"center": [2.6, -2.0], "diameter": 5.0}
+        with (
+            mock.patch.object(
+                task.one.alyx, "rest", return_value={"json": {"craniotomy_00": craniotomy}}
+            ),
+            mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
+        ):
+            task.register_craniotomy_center(np.array([2438.14, -1726.94]))
+
+        update_mock.assert_called_once()
+        args, kwargs = update_mock.call_args
+        self.assertEqual(("subjects", "SP000"), args)
+        sent = kwargs["data"]["craniotomy_00"]
+        np.testing.assert_allclose([2.438, -1.727], sent.pop("center_resolved"))
+        self.assertEqual(craniotomy, sent)
+
+    def test_register_craniotomy_center_multiple_craniotomies(self):
+        """Test that a subject with more than one craniotomy is refused."""
+        task = self.make_task(register_data=True)
+        subject_json = {"json": {"craniotomy_00": {}, "craniotomy_01": {}}}
+        with (
+            mock.patch.object(task.one.alyx, "rest", return_value=subject_json),
+            mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
+            self.assertRaises(NotImplementedError),
+        ):
+            task.register_craniotomy_center(np.array([2438.14, -1726.94]))
+        update_mock.assert_not_called()
+
+
+class TestReferenceImageTools(unittest.TestCase):
+    """Tests for building the reference image from the reference stack's ScanImage metadata."""
+
+    def test_create_reference_image_single_roi_as_dict(self):
+        """Test that a single Roi stored as a dict gives the same image as a one-element list."""
+        meta = reference_stack_metadata()["rawScanImageMeta"]
+        rois = meta["Artist"]["RoiGroups"]["imagingRoiGroup"]
+        size_px = np.array([100, 50])
+        pixels = np.array([[0.0, 0.0], [99.0, 49.0], [12.5, 30.0]])
+
+        rois["rois"] = [rois["rois"][0]]
+        as_list = reference_image_tools.create_reference_image(meta, size_px, dims=("Y", "X"))
+        rois["rois"] = rois["rois"][0]
+        as_dict = reference_image_tools.create_reference_image(meta, size_px, dims=("Y", "X"))
+
+        np.testing.assert_array_equal(
+            as_list.coordinate_systems.transform(pixels, "pixel", "um_global"),
+            as_dict.coordinate_systems.transform(pixels, "pixel", "um_global"),
+        )
+
 
 class TestAlyx(AlignmentTestCase):
     """Tests for the methods writing to Alyx."""
-
-    def test_update_craniotomy_center(self):
-        """Test that the resolved craniotomy center is derived and returned."""
-        task = self.make_task(register_data=False, write_outputs=True)
-        ref_image_meta = task.data_loader.reference_stack_metadata.load()
-        ref_stack_mlapdv = histology_mlapdv() * 1e3  # μm -> the method divides by 1e3
-
-        subject_json = {"json": {"craniotomy_00": {"center": [2.5, -2.3]}}}
-        with (
-            mock.patch.object(task.one.alyx, "rest", return_value=subject_json),
-            mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
-        ):
-            craniotomy_resolved = task.update_craniotomy_center(ref_image_meta, ref_stack_mlapdv)
-
-        self.assertEqual(3, craniotomy_resolved.size)
-        # the metadata is updated in place with the resolved center
-        self.assertEqual(craniotomy_resolved[0], ref_image_meta["centerMM"]["ML_resolved"])
-        self.assertEqual(craniotomy_resolved[1], ref_image_meta["centerMM"]["AP_resolved"])
-
-        # register_data is off, so the subject JSON is left untouched
-        update_mock.assert_not_called()
-
-    def test_update_craniotomy_center_reference_session(self):
-        """Test updating the reference session JSON."""
-        task = self.make_task(
-            register_data=True, write_outputs=True, reference_session_path=self.session_path
-        )
-        ref_image_meta = task.data_loader.reference_stack_metadata.load()
-        ref_stack_mlapdv = histology_mlapdv() * 1e3  # μm -> the method divides by 1e3
-
-        subject_json = {"json": {"craniotomy_00": {"center": [2.5, -2.3]}}}
-        with (
-            mock.patch.object(task.one.alyx, "rest", return_value=subject_json),
-            mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
-        ):
-            craniotomy_resolved = task.update_craniotomy_center(ref_image_meta, ref_stack_mlapdv)
-
-        self.assertEqual(3, craniotomy_resolved.size)
-        # the metadata is updated in place with the resolved center
-        self.assertEqual(craniotomy_resolved[0], ref_image_meta["centerMM"]["ML_resolved"])
-        self.assertEqual(craniotomy_resolved[1], ref_image_meta["centerMM"]["AP_resolved"])
 
     def test_register_brain_normal(self):
         """Test that the surface normal is added to the craniotomy the metadata center matches.

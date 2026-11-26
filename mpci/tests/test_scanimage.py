@@ -7,12 +7,40 @@ from copy import deepcopy
 from itertools import chain
 from unittest import mock
 
+import json
+
 import numpy as np
 from one.api import ONE
 
-from mpci.scanimage.io import patch_imaging_meta
+from mpci.scanimage.io import get_circle_offset, patch_imaging_meta
 from mpci.scanimage.task import MesoscopeCompress
 from mpci.tests import TEST_DB, IntegrationTestCase
+
+
+REFERENCE_META_FILE = Path(__file__).parent / "fixtures" / "alignment" / "referenceImage.meta.json"
+
+
+class TestCircleOffset(unittest.TestCase):
+    """Test reading ScanImage's craniotomy circle from the reference stack metadata."""
+
+    def setUp(self):
+        self.meta = json.loads(REFERENCE_META_FILE.read_text(encoding="utf-8"))["rawScanImageMeta"]
+        self.assertIn("SI.hDisplay.circleOffset = [0 0]\n", self.meta["Software"])
+
+    def test_get_circle_offset(self):
+        """Test that the circle offset is read in µm, in ScanImage's (X, Y) order by default."""
+        self.meta["Software"] = self.meta["Software"].replace(
+            "SI.hDisplay.circleOffset = [0 0]", "SI.hDisplay.circleOffset = [300 -50]"
+        )
+        self.assertEqual((300.0, -50.0), get_circle_offset(self.meta))
+        self.assertEqual((-50.0, 300.0), get_circle_offset(self.meta, dims=("Y", "X")))
+
+    def test_get_circle_offset_without_circle(self):
+        """Test that metadata without the circle, as from ScanImage 2023, gives the scan center."""
+        software = self.meta["Software"]
+        self.meta["Software"] = software.replace("SI.hDisplay.circleOffset = [0 0]\n", "")
+        self.assertNotIn("circleOffset", self.meta["Software"])
+        self.assertEqual((0.0, 0.0), get_circle_offset(self.meta))
 
 
 class TestImagingMeta(unittest.TestCase):
