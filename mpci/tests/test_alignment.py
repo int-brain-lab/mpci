@@ -289,7 +289,7 @@ class AlignmentTestCase(unittest.TestCase):
 
 
 class TestSetup(AlignmentTestCase):
-    """Tests for construction, teardown and the signature of the task."""
+    """Tests for construction and the signature of the task."""
 
     def test_init(self):
         """Test that the constructor resolves the collections of both sessions."""
@@ -300,18 +300,6 @@ class TestSetup(AlignmentTestCase):
         )
         self.assertEqual(self.ref_session_path, task.ref_session_path)
         self.assertEqual(self.one.path2eid.return_value, task.eid)
-        self.assertEqual([], task.links)
-
-    def test_tear_down(self):
-        """Test that teardown unlinks the symlinks the task created."""
-        task = self.make_task()
-        link = self.session_path / "alf" / "link.tif"
-        link.symlink_to(task.data_loader.reference_stack.path())
-        task.links.append(link)
-
-        with mock.patch("ibllib.pipes.tasks.Task.tearDown"):
-            task.tearDown()
-        self.assertFalse(link.is_symlink())
 
     def test_signature(self):
         """Test that the signature names the expected input and output datasets."""
@@ -346,7 +334,7 @@ class TestStaging(AlignmentTestCase):
     Each `ensure_local_*` has to leave the matching `available()` of `reference_data_loader`
     true, whichever route it took to get there, which is what these tests check.
 
-    Off popeye the tasks are built with `force`, so the histology retrieval runs through
+    The tasks are built with `force`, so the histology retrieval runs through
     `ServerGlobusDataHandler` rather than through `self.data_handler.__class__`. That keeps the
     handler patchable by name, so no stand-in handler class is needed.
     """
@@ -368,26 +356,6 @@ class TestStaging(AlignmentTestCase):
         """
         np.save(self.histology_file, np.zeros((*REF_STACK_SHAPE[1:], 3), dtype="uint16"))
         return self.histology_file
-
-    def make_popeye_task(self) -> MesoscopeFOVAlignment:
-        """Build a task as it runs on popeye, past the setup that repoints its loaders.
-
-        Returns
-        -------
-        MesoscopeFOVAlignment
-            A task whose reference loader reads from the quarantine mirror rather than from
-            the reference session itself.
-        """
-        task = self.make_task(location="popeye")
-        task.data_handler = mock.MagicMock(
-            root_path=self.root, patch_path=self.root / "quarantine"
-        )
-        task.one.get_details.return_value = {"lab": "cortexlab"}
-        task.one.eid2path.return_value = ALFPath(self.ref_session_path)
-        # the real setUp resolves signatures and data handlers, neither of which is under test
-        with mock.patch("ibllib.pipes.tasks.Task.setUp", return_value=True):
-            task.setUp()
-        return task
 
     #
     # the histology
@@ -487,68 +455,55 @@ class TestStaging(AlignmentTestCase):
             ):
                 task.ensure_local_reference_session_histology()
 
-    def test_histology_on_popeye_is_linked_from_the_histology_folder(self):
-        """Test that the file the histology pipeline wrote is linked into the mirror.
-
-        It lives outside any session folder there, so the loader can only reach it through a
-        link it can see.
-        """
-        task = self.make_popeye_task()
-        histology_source = (
-            self.root
-            / "histology"
-            / "cortexlab"
-            / "SP000/2023-01-01/001"
-            / "referenceImage.mlapdv.npy"
-        )
-        histology_source.parent.mkdir(parents=True)
-        np.save(histology_source, np.zeros((*REF_STACK_SHAPE[1:], 3), dtype="uint16"))
-
-        self.assertFalse(task.reference_data_loader.histology.available())
-        local_file = task.ensure_local_reference_session_histology()
-
-        self.assertTrue(task.reference_data_loader.histology.available())
-        self.assertEqual(task.reference_data_loader.histology.path, local_file)
-        self.assertEqual(histology_source, local_file.readlink())
-        self.assertTrue(local_file.is_relative_to(self.root / "quarantine"))
-        self.assertEqual([local_file], task.links)
-        # nothing was transferred, and nothing was written into the reference session
-        task.one.alyx.download_file.assert_not_called()
-        self.assertFalse(self.histology_file.exists())
-
     #
     # the reference session's reference stack
     #
 
     def test_reference_stack_is_read_where_it_lies(self):
-        """Test that off popeye the stack needs no staging at all."""
+        """Test that the stack and its metadata are read in the reference session itself."""
         task = self.make_task()
-        self.assertNotEqual("popeye", task.location)
-        expected = self.reference_collection / "referenceImage.stack.tif"
-
-        self.assertEqual(expected, task.ensure_local_reference_session_reference_stack())
-        self.assertTrue(task.reference_data_loader.reference_stack.available())
-        self.assertEqual([], task.links)
-
-    def test_histology_transform_on_popeye_is_linked_from_the_histology_folder(self):
-        """Test that the subject's registration folder is linked into the mirror's subject."""
-        task = self.make_popeye_task()
-        transform_source = (
-            self.root / "histology" / "cortexlab" / "SP000" / "downsampledStacks_25" / "ARA2sample"
+        self.assertEqual(
+            self.reference_collection / "referenceImage.stack.tif",
+            task.ensure_local_reference_session_reference_stack(),
         )
-        shutil.copytree(TRANSFORM_FIXTURE_PATH, transform_source)
+        self.assertEqual(
+            self.reference_collection / "referenceImage.meta.json",
+            task.ensure_local_reference_session_reference_stack_metadata(),
+        )
 
-        self.assertFalse(task.reference_data_loader.histology_transform.available())
-        local_folder = task.ensure_local_reference_session_histology_transform()
+    def test_missing_reference_files_are_reported_missing(self):
+        """Test that a reference stack or metadata that isn't there raises FileNotFoundError.
 
-        self.assertTrue(task.reference_data_loader.histology_transform.available())
-        self.assertEqual(task.reference_data_loader.histology_transform.path, local_folder)
-        self.assertEqual(transform_source, local_folder.readlink())
-        self.assertTrue(local_folder.is_relative_to(self.root / "quarantine"))
-        self.assertEqual([local_folder], task.links)
+        That is what `infer_possible_corrections` takes to mean the lateral correction is not
+        possible, rather than an error of the task.
+        """
+        (self.reference_collection / "referenceImage.stack.tif").unlink()
+        (self.reference_collection / "referenceImage.meta.json").unlink()
+        task = self.make_task(location="server")
+        for ensure_local in (
+            task.ensure_local_reference_session_reference_stack,
+            task.ensure_local_reference_session_reference_stack_metadata,
+        ):
+            with self.subTest(call=ensure_local.__name__):
+                with self.assertRaises(FileNotFoundError):
+                    ensure_local()
+        # nothing was linked or written into the reference session
+        self.assertEqual(
+            ["referenceImage.points.json"],
+            sorted(p.name for p in self.reference_collection.iterdir()),
+        )
+
+    def test_missing_reference_stack_rules_out_the_lateral_correction(self):
+        """Test that a reference session without its stack still runs, without the correction."""
+        (self.reference_collection / "referenceImage.stack.tif").unlink()
+        task = self.make_task(location="server")
+        with mock.patch.object(task, "ensure_local_reference_session_histology"):
+            with self.assertLogs("mpci.alignment.task", "WARNING"):
+                corrections = task.infer_possible_corrections()
+        self.assertFalse(corrections["lateral_correct"])
 
     def test_histology_transform_downloaded_over_http(self):
-        """Test that off popeye both registration files are downloaded into the subject."""
+        """Test that both registration files are downloaded into the subject."""
         task = self.make_task()
         task.one.get_details.return_value = {"lab": "cortexlab"}
         task.one.alyx._par.HTTP_DATA_SERVER = "https://data.server"
@@ -576,37 +531,6 @@ class TestStaging(AlignmentTestCase):
             ],
             task.one.alyx.download_file.call_args[0][0],
         )
-
-    def test_reference_stack_on_popeye_is_linked_into_the_mirror(self):
-        """Test that on popeye the stack is symlinked out of the read-only mount."""
-        task = self.make_popeye_task()
-        self.assertFalse(task.reference_data_loader.reference_stack.available())
-
-        link = task.ensure_local_reference_session_reference_stack()
-
-        self.assertTrue(task.reference_data_loader.reference_stack.available())
-        self.assertTrue(link.is_symlink())
-        # the link points at the stack of the reference session on the mount
-        self.assertEqual(self.reference_collection / "referenceImage.stack.tif", link.readlink())
-        # and sits under the quarantine folder, in a folder named after the task
-        self.assertTrue(link.is_relative_to(self.root / "quarantine" / type(task).__name__))
-        # it is kept for tearDown to unlink
-        self.assertEqual([link], task.links)
-        self.assertEqual(REF_STACK_SHAPE, task.reference_data_loader.reference_stack.load().shape)
-
-    def test_reference_stack_on_popeye_replaces_a_stale_link(self):
-        """Test that an existing symlink is replaced rather than left pointing somewhere else."""
-        task = self.make_popeye_task()
-        link = task.ensure_local_reference_session_reference_stack()
-        link.unlink()
-        link.symlink_to(self.session_path / "raw_imaging_data_00" / "reference")
-
-        # available() is what short-circuits, and a link to a folder still counts as present,
-        # so the stale link has to be replaced by the staging itself
-        task.links.clear()
-        link.unlink()
-        link = task.ensure_local_reference_session_reference_stack()
-        self.assertEqual(self.reference_collection / "referenceImage.stack.tif", link.readlink())
 
     #
     # without a reference session there is nothing to stage

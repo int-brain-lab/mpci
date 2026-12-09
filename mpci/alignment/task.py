@@ -26,10 +26,8 @@ from one.alf.path import ALFPath
 
 from ibllib.oneibl.data_handlers import (
     ExpectedDataset,
-    PopeyeDataHandler,
     ServerGlobusDataHandler,
 )
-from ibllib.oneibl.patcher import S3Patcher
 
 from mpci.alignment import brain_surface, reference_image_tools
 from mpci.alignment.stack_registration import (
@@ -46,7 +44,6 @@ from mpci.loaders.local import (
     HISTOLOGY_TRANSFORM_FOLDER,
     MISSING_DATA_ERRORS,
     MesoscopeLocalDataLoader,
-    find_file,
 )
 from mpci.scanimage.io import get_circle_offset
 
@@ -66,19 +63,6 @@ IBL_MESOSCOPE_DEFINITIONS = {
 }
 
 _logger = logging.getLogger(__name__)
-
-
-class PopeyeS3DataHandler(PopeyeDataHandler):
-    # don't look. There is nothing to see here.
-    def uploadData(self, outputs, version, **kwargs):
-        if isinstance(outputs, list):
-            versions = [version for _ in outputs]
-        else:
-            versions = [version]
-        s3_patcher = S3Patcher(one=self.one)
-        return s3_patcher.patch_dataset(
-            outputs, created_by=self.one.alyx.user, versions=versions, **kwargs
-        )
 
 
 #
@@ -174,10 +158,6 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         ValueError
             If the resolved ONE instance is offline.
         """
-        # on popeye the outputs are patched to S3, so the handler has to be picked before the
-        # parent constructor resolves one from the location
-        if kwargs.get("location") == "popeye":
-            kwargs.setdefault("data_handler_class", PopeyeS3DataHandler)
         super().__init__(*args, one=one or ONE(), **kwargs)
 
         if self.one.offline:
@@ -186,12 +166,9 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         self.eid = self.one.path2eid(self.session_path)
 
         # reading is delegated to one loader per session; the loaders only read what is on
-        # disk, so getting the reference session's files there is this task's job, see the
-        # staging section below
+        # disk, see the staging section below for the reference session's files
         self.data_loader = MesoscopeLocalDataLoader(self.session_path, reference_collection)
 
-        # NB: `ref_session_path` stays the reference session's real path, as that is what Alyx
-        # is queried with; the loader may end up reading the files from somewhere else
         self.ref_session_path = None
         self.ref_session_eid = None
         self.reference_data_loader = None
@@ -202,9 +179,6 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             )
             # the loaders are ONE-free, so resolving the reference session is done here
             self.ref_session_eid = self.one.path2eid(self.ref_session_path)
-
-        # keep references to links for unlinking during tearDown
-        self.links: list[Path] = []
 
         # the atlas is a dependency of this task rather than data of the session it processes,
         # so it is loaded here: a task that cannot get one cannot do its job at all
@@ -224,7 +198,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             match self.location:
                 case "server":
                     backup_folder = Path("/mnt/s0/Data/backups")
-                case "popeye" | "local":
+                case "local":
                     backup_folder = Path.home() / "backups"
                 case _:
                     raise NotImplementedError(
@@ -239,68 +213,6 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             self.ref_session_path,
         )
 
-    def setUp(self, **kwargs):
-        """Run the default setup, then point both loaders at where the files can be read.
-
-        On popeye the data handler symlinks this session into a quarantine folder and repoints
-        `session_path` at it, so its loader has to follow. The reference session is not part of
-        the signature and so is not staged by the handler; its loader is pointed at the mirror
-        that `ensure_local_*` symlinks into, see the staging section.
-
-        Parameters
-        ----------
-        **kwargs : dict
-            Keyword arguments forwarded to `MesoscopeTask.setUp`.
-
-        Returns
-        -------
-        bool
-            Whatever the default setup reported.
-        """
-        _logger.debug("Setting up %s for %s", type(self).__name__, self.session_path)
-        status = super().setUp(**kwargs)
-        # `data_loader` was built in __init__ against the original session_path; if the data
-        # handler above staged this session somewhere else (e.g. popeye's quarantine folder,
-        # which repoints session_path), that loader now reads from the wrong place and has to
-        # be rebuilt. Off popeye nothing moves, so the path still matches and this is a no-op.
-        #
-        # the collection a session's reference data sits in does not depend on where the files
-        # were staged, so both loaders are rebuilt with the one already resolved - re-inferring
-        # it here instead could fail, since a freshly staged folder may not have every file
-        # symlinked into it yet
-        if self.data_loader.session_path != self.session_path:
-            _logger.debug("session staged to %s, rebuilding its loader", self.session_path)
-            self.data_loader = MesoscopeLocalDataLoader(
-                self.session_path, self.data_loader.reference_collection
-            )
-
-        if self.location == "popeye" and self.reference_data_loader is not None:
-            # the reference session is not part of this task's signature, so the data handler
-            # above never stages it. Its files instead trickle into a quarantine mirror one at
-            # a time, symlinked lazily by ensure_local_reference_session_* only as each is
-            # needed - so the loader is pointed at that mirror now, even though nothing may be
-            # symlinked into it yet.
-            #
-            # NB: the collection is read off the loader being replaced, which the right hand
-            # side being evaluated first makes safe
-            self.reference_data_loader = MesoscopeLocalDataLoader(
-                self.reference_session_mirror_path(),
-                self.reference_data_loader.reference_collection,
-            )
-            _logger.debug(
-                "reference session's loader repointed at quarantine mirror %s",
-                self.reference_data_loader.session_path,
-            )
-        return status
-
-    def tearDown(self):
-        """Unlink any symlinks staging created, then run the default teardown."""
-        if self.links:
-            _logger.debug("unlinking %d staged symlink(s)", len(self.links))
-        for link in self.links:
-            link.unlink()
-        super().tearDown()
-
     #
     #  ######  ########    ###     ######   #### ##    ##  ######
     # ##    ##    ##      ## ##   ##    ##   ##  ###   ## ##    ##
@@ -310,10 +222,11 @@ class MesoscopeFOVAlignment(MesoscopeTask):
     # ##    ##    ##    ##     ## ##    ##   ##  ##   ### ##    ##
     #  ######     ##    ##     ##  ######   #### ##    ##  ######
     #
-    # The loaders only read what is already on disk. Getting the reference session's files
-    # there - it is not part of this task's signature, so no data handler stages it - is what
-    # the methods below are for. Each of them guarantees that the matching `can_load_*` of
-    # `reference_data_loader` is true once it returns, or raises.
+    # The loaders only read what is already on disk. The reference session is not part of this
+    # task's signature, so no data handler stages it: its reference stack and metadata are read
+    # where they lie, and the histology and its transform are fetched into it when missing.
+    # Each method below guarantees that the matching `available()` of `reference_data_loader`
+    # is true once it returns, or raises.
     #
 
     def _assert_reference_session(self, what: str) -> None:
@@ -332,65 +245,8 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         if self.reference_data_loader is None:
             raise ValueError(f"cannot reach {what}: no reference session path was given")
 
-    def reference_session_mirror_path(self) -> Path:
-        """Return the quarantine session path the reference session's files are mirrored into.
-
-        On popeye the reference session is not directly readable, so its files are symlinked
-        into the task quarantine folder and read from there. Only the quarantine is written to,
-        never the reference session itself.
-
-        Returns
-        -------
-        pathlib.Path
-            Session path of the mirror, i.e. the folder the reference collection sits in.
-
-        Raises
-        ------
-        ValueError
-            If the task was constructed without a reference session path.
-        """
-        self._assert_reference_session("the reference session")
-        lab = self.one.get_details(self.ref_session_path)["lab"]
-        return (
-            self.data_handler.patch_path
-            / type(self).__name__
-            / lab
-            / "Subjects"
-            / self.ref_session_path.session_path_short()
-        )
-
-    def _symlink_into_mirror(self, source: Path, link: Path | None = None) -> Path:
-        """Symlink one of the reference session's files or folders into the quarantine mirror.
-
-        Parameters
-        ----------
-        source : pathlib.Path
-            The file or folder to link to, on a mount the loader cannot read from directly.
-        link : pathlib.Path, optional
-            Where the link goes, inside the mirror. Defaults to the mirror's reference
-            collection, under the name of `source`.
-
-        Returns
-        -------
-        pathlib.Path
-            Path of the created symlink. An existing link is replaced, and the new one is
-            unlinked on teardown.
-        """
-        link = link or self.reference_data_loader.reference_path / source.name
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(source)
-
-        # keep links for teardown
-        self.links.append(link)
-        return link
-
     def ensure_local_reference_session_reference_stack(self) -> Path:
-        """Make the reference session's reference stack readable, and return its path.
-
-        Off popeye the stack is read where it lies. On popeye it is symlinked into the
-        quarantine mirror the loader reads from.
+        """Return the path of the reference session's reference stack, which has to be on disk.
 
         Returns
         -------
@@ -405,15 +261,12 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             If no reference stack is found.
         """
         self._assert_reference_session("the reference session's reference stack")
-        return self._ensure_local_reference_collection_file(
-            self.reference_data_loader.reference_stack, "*referenceImage.stack*"
+        return self._reference_collection_file(
+            self.reference_data_loader.reference_stack, "reference stack"
         )
 
     def ensure_local_reference_session_reference_stack_metadata(self) -> Path:
-        """Make the reference session's reference stack metadata readable, and return its path.
-
-        Off popeye the file is read where it lies. On popeye it is symlinked into the
-        quarantine mirror the loader reads from.
+        """Return the path of the reference session's reference stack metadata, on disk.
 
         Returns
         -------
@@ -428,20 +281,20 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             If no reference stack metadata is found.
         """
         self._assert_reference_session("the reference session's reference stack metadata")
-        return self._ensure_local_reference_collection_file(
-            self.reference_data_loader.reference_stack_metadata, "*referenceImage.meta*"
+        return self._reference_collection_file(
+            self.reference_data_loader.reference_stack_metadata, "reference stack metadata"
         )
 
-    def _ensure_local_reference_collection_file(self, loader, pattern: str) -> Path:
-        """Make one file of the reference session's reference collection readable.
+    def _reference_collection_file(self, loader, what: str) -> Path:
+        """Return the path of one file of the reference session's reference collection.
 
         Parameters
         ----------
         loader : mpci.loaders.local.DataLoader
             The loader of `reference_data_loader` that reads the file, e.g. its
             `reference_stack`.
-        pattern : str
-            Glob pattern matching the file in the reference collection.
+        what : str
+            What the file is, for the error message.
 
         Returns
         -------
@@ -451,21 +304,12 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         Raises
         ------
         FileNotFoundError
-            If no file matching `pattern` is found.
+            If the file is not in the reference session's reference collection.
         """
-        if loader.available():
-            _logger.debug("reference session's %s already local at %s", pattern, loader.path())
-            return loader.path()
-
-        source_folder = (
-            self.data_handler.root_path
-            / self.one.get_details(self.ref_session_path)["lab"]
-            / "Subjects"
-            / self.ref_session_path.session_path_short()
-            / self.reference_data_loader.reference_collection
-        )
-        _logger.debug("symlinking reference session's %s from %s", pattern, source_folder)
-        self._symlink_into_mirror(find_file(source_folder, pattern))
+        if not loader.available():
+            raise FileNotFoundError(
+                f"no {what} in the reference session's {self.reference_data_loader.reference_path}"
+            )
         return loader.path()
 
     def ensure_local_reference_session_histology(self, clobber: bool = False) -> Path:
@@ -476,15 +320,13 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         dimensions representing (ml, ap, dv). The first two dimensions (h, w) should equal
         those of the reference stack.
 
-        On popeye the file lives in the histology folder and is symlinked into the quarantine
-        mirror the loader reads from. Elsewhere it is fetched with a data handler, falling back
-        to a direct Globus transfer and then to HTTP.
+        It is fetched with a data handler, falling back to a direct Globus transfer and then to
+        HTTP.
 
         Parameters
         ----------
         clobber : bool
-            If True, re-download the file even if it exists locally. Ignored on popeye, where
-            the file is only ever linked to.
+            If True, re-download the file even if it exists locally.
 
         Returns
         -------
@@ -501,18 +343,6 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         """
         self._assert_reference_session("the reference session's histology")
         if not clobber and self.reference_data_loader.histology.available():
-            return self.reference_data_loader.histology.path
-
-        if self.location == "popeye":
-            lab = self.one.get_details(self.ref_session_path)["lab"]
-            histology_file = (
-                self.data_handler.root_path
-                / "histology"
-                / lab
-                / self.ref_session_path.session_path_short()
-                / HISTOLOGY_FILENAME
-            )
-            self._symlink_into_mirror(histology_file)
             return self.reference_data_loader.histology.path
 
         signature = {
@@ -585,8 +415,8 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         """Make the registration of the subject's cleared brain readable, and return its path.
 
         This is brainregister's `ARA2sample` folder, one per subject, in the subject's folder
-        of the histology folder. On popeye that folder is symlinked into the mirror; anywhere
-        else its two parameter files are downloaded over HTTP into the subject folder.
+        of the histology folder. Its two parameter files are downloaded over HTTP into the
+        subject folder.
 
         Returns
         -------
@@ -607,12 +437,6 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         # the folder's place in the histology folder, below its root
         lab = self.one.get_details(self.ref_session_path)["lab"]
         transform_folder = Path(lab, self.ref_session_path.subject, HISTOLOGY_TRANSFORM_FOLDER)
-
-        if self.location == "popeye":
-            return self._symlink_into_mirror(
-                self.data_handler.root_path / "histology" / transform_folder,
-                link=transform_loader.path,
-            )
 
         remote_folder = (
             f"{self.one.alyx._par.HTTP_DATA_SERVER}/histology/{transform_folder.as_posix()}"
