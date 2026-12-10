@@ -588,9 +588,9 @@ class TestHistologyTransform(LoaderTestCase):
 
     def test_reads_the_registration_folder(self):
         """Test that the folder is known before it exists, and loads as sample -> atlas."""
-        subject_path = self.session_path.parents[1]
-        source = HistologyTransformLoader(subject_path)
-        expected = subject_path / HISTOLOGY_TRANSFORM_FOLDER
+        # kept with the histology, in the reference session's reference collection
+        source = HistologyTransformLoader(self.reference_path)
+        expected = self.reference_path / HISTOLOGY_TRANSFORM_FOLDER
         self.assertEqual(expected, Path(source.path))
         self.assertFalse(source.available())
 
@@ -611,7 +611,7 @@ class TestMesoscopeLocalDataLoader(LoaderTestCase):
             "reference_stack_metadata": self.reference_path,
             "brain_surface_points": self.reference_path,
             "histology": self.reference_path,
-            "histology_transform": self.session_path.parents[1],
+            "histology_transform": self.reference_path,
         }
         for name, folder in expected.items():
             with self.subTest(source=name):

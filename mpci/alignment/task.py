@@ -3,11 +3,14 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
+import tempfile
 from itertools import product
 from pathlib import Path
 from typing import Literal
 from collections import Counter
 from datetime import datetime
+from urllib.error import HTTPError
 from uuid import UUID, uuid4
 import shutil
 
@@ -328,13 +331,16 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         dimensions representing (ml, ap, dv). The first two dimensions (h, w) should equal
         those of the reference stack.
 
-        It is fetched with a data handler, falling back to a direct Globus transfer and then to
-        HTTP.
+        If it is not in the reference session's reference collection, it is downloaded there
+        over HTTP, from the reference session's folder in the data server's histology folder.
+        That writes into the reference session whatever `write_outputs` says: it stages an
+        input rather than writing an output. A copy that is already there is used as it is, and
+        logged with its date and size; it is not compared with the server's.
 
         Parameters
         ----------
         clobber : bool
-            If True, re-download the file even if it exists locally.
+            If True, download the file again even if a copy is there.
 
         Returns
         -------
@@ -346,8 +352,152 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         ------
         ValueError
             If the task was constructed without a reference session path.
-        AssertionError
-            If the file could neither be transferred via Globus nor downloaded via HTTP.
+        FileNotFoundError
+            If the data server has no histology for the reference session.
+        """
+        self._assert_reference_session("the reference session's histology")
+        histology = self.reference_data_loader.histology
+        if clobber or not histology.available():
+            lab = self.one.get_details(self.ref_session_path)["lab"]
+            remote = f"{lab}/{self.ref_session_path.session_path_short()}/{HISTOLOGY_FILENAME}"
+            download = self._download_from_histology_server([remote], next_to=histology.path)
+            downloaded = download / HISTOLOGY_FILENAME
+            if not downloaded.exists():
+                shutil.rmtree(download)
+                raise RuntimeError(f"downloading {remote} produced no {HISTOLOGY_FILENAME}")
+            # the rename is atomic: another run of the subject sees either no file or all of it
+            os.replace(downloaded, histology.path)
+            download.rmdir()
+        self._log_staged(histology.path)
+        return histology.path
+
+    def ensure_local_reference_session_histology_transform(self) -> Path:
+        """Make the registration of the subject's cleared brain readable, and return its path.
+
+        This is brainregister's `ARA2sample` folder, one per subject. It is kept with the
+        histology, in the reference session's reference collection. If it is not there, its two
+        parameter files are downloaded over HTTP, from the subject's folder in the data server's
+        histology folder. As for the histology, this does not depend on `write_outputs`, and a
+        folder that is already there is used as it is.
+
+        Returns
+        -------
+        pathlib.Path
+            Path the loader reads the registration from, i.e.
+            `reference_data_loader.histology_transform.path`.
+
+        Raises
+        ------
+        ValueError
+            If the task was constructed without a reference session path.
+        FileNotFoundError
+            If the data server has no registration for the subject.
+        """
+        self._assert_reference_session("the subject's histology transform")
+        transform_loader = self.reference_data_loader.histology_transform
+        if not transform_loader.available():
+            lab = self.one.get_details(self.ref_session_path)["lab"]
+            remote_folder = Path(
+                lab, self.ref_session_path.subject, HISTOLOGY_TRANSFORM_FOLDER
+            ).as_posix()
+            download = self._download_from_histology_server(
+                [f"{remote_folder}/{filename}" for filename in HISTOLOGY_TRANSFORM_FILENAMES],
+                next_to=transform_loader.path,
+            )
+            # the folder appears only once both files are in it, so it never looks complete
+            # before it is; another run of the subject may have put it in place meanwhile
+            try:
+                os.rename(download, transform_loader.path)
+            except OSError:
+                shutil.rmtree(download)
+                if not transform_loader.available():
+                    raise
+        for filename in HISTOLOGY_TRANSFORM_FILENAMES:
+            self._log_staged(transform_loader.path / filename)
+        return transform_loader.path
+
+    def _download_from_histology_server(self, remote_paths: list[str], next_to: Path) -> Path:
+        """Download files from the data server's histology folder into a temporary folder.
+
+        The temporary folder is created next to the file or folder the download is for, on the
+        same file system, so that the caller can rename the download into place atomically.
+
+        Parameters
+        ----------
+        remote_paths : list of str
+            The files to download, relative to the histology folder's root, e.g.
+            'cortexlab/SP058/2024-08-14/001/referenceImage.mlapdv.npy'.
+        next_to : pathlib.Path
+            Where the download will go; the temporary folder is created in its parent folder.
+
+        Returns
+        -------
+        pathlib.Path
+            The temporary folder, holding the downloaded files under their own names.
+
+        Raises
+        ------
+        FileNotFoundError
+            If the server does not have one of the files (HTTP 404). Any other error, e.g. the
+            server not being reachable, is raised as it is.
+        """
+        next_to.parent.mkdir(parents=True, exist_ok=True)
+        download = Path(tempfile.mkdtemp(prefix=f".{next_to.name}.", dir=next_to.parent))
+        server = f"{self.one.alyx._par.HTTP_DATA_SERVER}/histology"
+        try:
+            for remote in remote_paths:
+                _logger.info("downloading %s/%s into %s", server, remote, next_to.parent)
+                self.one.alyx.download_file(f"{server}/{remote}", target_dir=download)
+        except HTTPError as e:
+            shutil.rmtree(download)
+            if e.code == 404:
+                raise FileNotFoundError(f"not on the data server: {server}/{remote}") from e
+            raise
+        except BaseException:
+            shutil.rmtree(download, ignore_errors=True)
+            raise
+        return download
+
+    @staticmethod
+    def _log_staged(path: Path) -> None:
+        """Log which staged file a run uses, with its date and size.
+
+        A staged copy is never compared with the server's, so the log is how to tell which
+        version a run used.
+
+        Parameters
+        ----------
+        path : pathlib.Path
+            The staged file.
+        """
+        stat = path.stat()
+        _logger.info(
+            "using %s, modified %s, %d bytes",
+            path,
+            datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+            stat.st_size,
+        )
+
+    def _fetch_histology_via_globus(self, clobber: bool = False) -> Path:
+        """Fetch the reference session's histology by the earlier routes. Not called.
+
+        Kept for reference, as it was before the histology was fetched over HTTP only:
+        - a data handler, asked for the histology as an input dataset, which cannot deliver it,
+          as the histology is not registered on Alyx;
+        - a Globus transfer from a hand-mounted histology endpoint, whose destination leaves out
+          the subject folder (`local_file.parts[-5:]` should be `parts[-6:]`), see
+          `scripts/todo_alignment.md`;
+        - and HTTP, as the last resort.
+
+        Parameters
+        ----------
+        clobber : bool
+            If True, fetch the file again even if a copy is there.
+
+        Returns
+        -------
+        pathlib.Path
+            Path the loader reads the histology from.
         """
         self._assert_reference_session("the reference session's histology")
         if not clobber and self.reference_data_loader.histology.available():
@@ -418,44 +568,6 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             f"histology ended up at {local_file} rather than at {histology_path}"
         )
         return histology_path
-
-    def ensure_local_reference_session_histology_transform(self) -> Path:
-        """Make the registration of the subject's cleared brain readable, and return its path.
-
-        This is brainregister's `ARA2sample` folder, one per subject, in the subject's folder
-        of the histology folder. Its two parameter files are downloaded over HTTP into the
-        subject folder.
-
-        Returns
-        -------
-        pathlib.Path
-            Path the loader reads the registration from, i.e.
-            `reference_data_loader.histology_transform.path`.
-
-        Raises
-        ------
-        ValueError
-            If the task was constructed without a reference session path.
-        """
-        self._assert_reference_session("the subject's histology transform")
-        transform_loader = self.reference_data_loader.histology_transform
-        if transform_loader.available():
-            return transform_loader.path
-
-        # the folder's place in the histology folder, below its root
-        lab = self.one.get_details(self.ref_session_path)["lab"]
-        transform_folder = Path(lab, self.ref_session_path.subject, HISTOLOGY_TRANSFORM_FOLDER)
-
-        remote_folder = (
-            f"{self.one.alyx._par.HTTP_DATA_SERVER}/histology/{transform_folder.as_posix()}"
-        )
-        _logger.info("downloading the histology transform from %s", remote_folder)
-        transform_loader.path.mkdir(parents=True, exist_ok=True)
-        self.one.alyx.download_file(
-            [f"{remote_folder}/{filename}" for filename in HISTOLOGY_TRANSFORM_FILENAMES],
-            target_dir=transform_loader.path,
-        )
-        return transform_loader.path
 
     def backup_file(self, filepath: Path) -> Path:
         """Copy a dataset into the backup folder, before it is overwritten.

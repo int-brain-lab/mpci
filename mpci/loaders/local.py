@@ -1051,8 +1051,10 @@ class HistologyLoader(DataLoader):
 class HistologyTransformLoader(DataLoader):
     """brainregister's registration of a subject's cleared brain to the Allen atlas.
 
-    Built on the subject folder rather than on a session, as there is one cleared brain per
-    subject. Read through ibl-brain-transforms, which is part of the `alignment` extra.
+    There is one cleared brain per subject. Its registration is kept with the histology, in the
+    reference collection of the subject's reference session, the session whose reference stack
+    was aligned to the cleared brain. Read through ibl-brain-transforms, which is part of the
+    `alignment` extra.
     """
 
     @property
@@ -1175,5 +1177,5 @@ class MesoscopeLocalDataLoader:
             self.reference_path, self.reference_stack_metadata
         )
         self.histology = HistologyLoader(self.reference_path)
-        # there is one cleared brain per subject, so its registration sits in the subject folder
-        self.histology_transform = HistologyTransformLoader(self.session_path.parents[1])
+        # there is one cleared brain per subject; its registration is kept with the histology
+        self.histology_transform = HistologyTransformLoader(self.reference_path)

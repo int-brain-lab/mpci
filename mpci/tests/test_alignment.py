@@ -28,6 +28,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 import numpy as np
 import tifffile
@@ -348,20 +349,46 @@ class TestStaging(AlignmentTestCase):
     """Tests for making the reference session's files readable by its loader.
 
     Each `ensure_local_*` has to leave the matching `available()` of `reference_data_loader`
-    true, whichever route it took to get there, which is what these tests check.
-
-    The tasks are built with `force`, so the histology retrieval runs through
-    `ServerGlobusDataHandler` rather than through `self.data_handler.__class__`. That keeps the
-    handler patchable by name, so no stand-in handler class is needed.
+    true, or raise, which is what these tests check.
     """
 
     def setUp(self) -> None:
         super().setUp()
         self.reference_collection = self.ref_session_path / "raw_imaging_data_00" / "reference"
         self.histology_file = self.reference_collection / "referenceImage.mlapdv.npy"
+        self.transform_folder = self.reference_collection / "downsampledStacks_25" / "ARA2sample"
+
+    def make_downloading_task(self, **kwargs) -> MesoscopeFOVAlignment:
+        """Build a task whose downloads write the files they name into their target folder.
+
+        Parameters
+        ----------
+        **kwargs : dict
+            Keyword arguments overriding the defaults passed to `MesoscopeFOVAlignment`.
+
+        Returns
+        -------
+        MesoscopeFOVAlignment
+            A task of lab 'cortexlab', on the data server 'https://data.server'.
+        """
+        task = self.make_task(**kwargs)
+        task.one.get_details.return_value = {"lab": "cortexlab"}
+        task.one.alyx._par.HTTP_DATA_SERVER = "https://data.server"
+
+        def download(url: str, target_dir: Path) -> Path:
+            """Stand in for ONE's download: the histology, or a file of the transform."""
+            name = url.rsplit("/", 1)[-1]
+            if name == "referenceImage.mlapdv.npy":
+                path = Path(target_dir, name)
+                np.save(path, np.zeros((*REF_STACK_SHAPE[1:], 3), dtype="uint16"))
+                return path
+            return Path(shutil.copy(TRANSFORM_FIXTURE_PATH / name, target_dir))
+
+        task.one.alyx.download_file.side_effect = download
+        return task
 
     def write_histology_file(self, *args, **kwargs) -> Path:
-        """Write the atlas indices where the retrieval expects to find them.
+        """Write the atlas indices where the loader reads them.
 
         Accepts and ignores any arguments, so that it can stand in for a transfer.
 
@@ -373,47 +400,108 @@ class TestStaging(AlignmentTestCase):
         np.save(self.histology_file, np.zeros((*REF_STACK_SHAPE[1:], 3), dtype="uint16"))
         return self.histology_file
 
+    def assert_no_download_left_over(self) -> None:
+        """Assert that no temporary download folder is left in the reference session."""
+        leftovers = [p for p in self.reference_collection.rglob(".*") if p.is_dir()]
+        self.assertEqual([], leftovers)
+
     #
     # the histology
     #
 
-    def test_histology_provided_by_the_data_handler(self):
+    def test_histology_downloaded_over_http(self):
+        """Test that a missing histology is downloaded into the reference session."""
+        task = self.make_downloading_task()
+        self.assertFalse(task.reference_data_loader.histology.available())
+
+        with self.assertLogs("mpci.alignment.task", "INFO") as logs:
+            local_file = task.ensure_local_reference_session_histology()
+
+        self.assertEqual(self.histology_file, local_file)
+        self.assertTrue(task.reference_data_loader.histology.available())
+        (url,) = task.one.alyx.download_file.call_args[0]
+        self.assertEqual(
+            "https://data.server/histology/cortexlab/SP000/2023-01-01/001/"
+            "referenceImage.mlapdv.npy",
+            url,
+        )
+        # it was downloaded into a temporary folder in the reference collection, then moved
+        target_dir = task.one.alyx.download_file.call_args[1]["target_dir"]
+        self.assertEqual(self.reference_collection, Path(target_dir).parent)
+        self.assert_no_download_left_over()
+        # the file used is logged with its date and size
+        self.assertTrue(any("using" in line and "bytes" in line for line in logs.output))
+
+    def test_histology_already_there_is_not_downloaded(self):
+        """Test that a copy in the reference session is used as it is."""
+        task = self.make_downloading_task()
+        self.write_histology_file()
+
+        self.assertEqual(self.histology_file, task.ensure_local_reference_session_histology())
+        task.one.alyx.download_file.assert_not_called()
+
+    def test_histology_clobber_downloads_again(self):
+        """Test that `clobber` replaces a copy that is there."""
+        task = self.make_downloading_task()
+        self.histology_file.write_text("an outdated copy")
+
+        task.ensure_local_reference_session_histology(clobber=True)
+
+        task.one.alyx.download_file.assert_called_once()
+        self.assertTrue(task.reference_data_loader.histology.usable())
+        self.assert_no_download_left_over()
+
+    def test_histology_missing_on_the_server(self):
+        """Test that a 404 means there is no histology, so the run can fall back to ESTIMATE."""
+        task = self.make_downloading_task()
+        task.one.alyx.download_file.side_effect = HTTPError(
+            "https://data.server/histology/...", 404, "Not Found", {}, None
+        )
+
+        with self.assertRaises(FileNotFoundError):
+            task.ensure_local_reference_session_histology()
+        self.assertFalse(self.histology_file.exists())
+        self.assert_no_download_left_over()
+
+        # which infer_possible_corrections takes to mean the histology is not possible
+        with self.assertLogs("mpci.alignment.task", "WARNING"):
+            self.assertFalse(task.infer_possible_corrections()["use_histology"])
+
+    def test_histology_server_errors_are_raised(self):
+        """Test that a failure other than a missing file is not taken for missing histology."""
+        task = self.make_downloading_task()
+        task.one.alyx.download_file.side_effect = HTTPError(
+            "https://data.server/histology/...", 500, "Internal Server Error", {}, None
+        )
+
+        with self.assertRaises(HTTPError):
+            task.ensure_local_reference_session_histology()
+        self.assert_no_download_left_over()
+
+    #
+    # the unused routes of the histology: a data handler, then a hand-mounted Globus endpoint
+    #
+
+    def test_unused_route_histology_provided_by_the_data_handler(self):
         """Test that a file the data handler puts in place needs no further retrieval."""
         task = self.make_task(force=True)
 
         with mock.patch("mpci.alignment.task.ServerGlobusDataHandler") as handler_class:
             # setting the handler up is what brings the file in
             handler_class.return_value.setUp.side_effect = self.write_histology_file
-            local_file = task.ensure_local_reference_session_histology()
+            local_file = task._fetch_histology_via_globus()
 
         self.assertEqual(self.histology_file, local_file)
-        self.assertTrue(task.reference_data_loader.histology.available())
-        # the handler is set up on the reference session, asking for the atlas indices
         session_path, signature = handler_class.call_args[0]
         self.assertEqual(self.ref_session_path, session_path)
         self.assertEqual(
             ["referenceImage.mlapdv.npy"],
             [dataset.identifiers[-1] for dataset in signature["input_files"]],
         )
-        handler_class.return_value.setUp.assert_called_once_with()
-        # neither fallback is needed
         handler_class.return_value.globus.mv.assert_not_called()
         task.one.alyx.download_file.assert_not_called()
 
-    def test_histology_already_local_is_not_fetched_again(self):
-        """Test that a histology the loader can already read short-circuits the whole retrieval."""
-        task = self.make_task(force=True)
-        self.write_histology_file()
-
-        with mock.patch("mpci.alignment.task.ServerGlobusDataHandler") as handler_class:
-            task.ensure_local_reference_session_histology()  # sets the handler up once
-            handler_class.reset_mock()
-            local_file = task.ensure_local_reference_session_histology()
-
-        self.assertEqual(self.histology_file, local_file)
-        handler_class.assert_not_called()
-
-    def test_histology_falls_back_to_globus(self):
+    def test_unused_route_histology_falls_back_to_globus(self):
         """Test that a missing file is fetched by mounting the histology folder over Globus."""
         task = self.make_task(force=True)
         task.one.get_details.return_value = {"lab": "cortexlab"}
@@ -424,52 +512,15 @@ class TestStaging(AlignmentTestCase):
             # the transfer is what puts the file in place
             globus.mv.side_effect = self.write_histology_file
             with self.assertLogs("mpci.alignment.task", "WARNING"):
-                local_file = task.ensure_local_reference_session_histology()
+                local_file = task._fetch_histology_via_globus()
 
         self.assertEqual(self.histology_file, local_file)
-        self.assertTrue(task.reference_data_loader.histology.available())
         globus.add_endpoint.assert_called_once_with(
             "endpoint-uuid", label="flatiron_histology", root_path="/histology/"
         )
         source, destination, remote, _ = globus.mv.call_args[0]
         self.assertEqual(("flatiron_histology", "local"), (source, destination))
         self.assertEqual(["cortexlab/SP000/2023-01-01/001/referenceImage.mlapdv.npy"], remote)
-        task.one.alyx.download_file.assert_not_called()
-
-    def test_histology_falls_back_to_http(self):
-        """Test that a failing Globus transfer is followed by an HTTP download."""
-        task = self.make_task(force=True)
-        task.one.get_details.return_value = {"lab": "cortexlab"}
-        task.one.alyx.download_file.side_effect = self.write_histology_file
-
-        with mock.patch("mpci.alignment.task.ServerGlobusDataHandler") as handler_class:
-            # without a flatiron endpoint the transfer cannot even be set up
-            handler_class.return_value.globus.endpoints = {}
-            with self.assertLogs("mpci.alignment.task", "ERROR"):
-                local_file = task.ensure_local_reference_session_histology()
-
-        self.assertEqual(self.histology_file, local_file)
-        self.assertTrue(task.reference_data_loader.histology.available())
-        (remote_file,) = task.one.alyx.download_file.call_args[0]
-        self.assertIn(
-            "/histology/cortexlab/SP000/2023-01-01/001/referenceImage.mlapdv.npy", remote_file
-        )
-        self.assertEqual(
-            self.histology_file.parent, task.one.alyx.download_file.call_args[1]["target_dir"]
-        )
-
-    def test_histology_that_never_arrives(self):
-        """Test that a retrieval putting nothing in place fails rather than reporting success."""
-        task = self.make_task(force=True)
-        task.one.get_details.return_value = {"lab": "cortexlab"}
-
-        with mock.patch("mpci.alignment.task.ServerGlobusDataHandler") as handler_class:
-            handler_class.return_value.globus.endpoints = {}
-            with (
-                self.assertLogs("mpci.alignment.task", "ERROR"),
-                self.assertRaises(AssertionError),
-            ):
-                task.ensure_local_reference_session_histology()
 
     #
     # the reference session's reference stack
@@ -518,24 +569,17 @@ class TestStaging(AlignmentTestCase):
                 corrections = task.infer_possible_corrections()
         self.assertFalse(corrections["lateral_correct"])
 
+    #
+    # the subject's histology transform
+    #
+
     def test_histology_transform_downloaded_over_http(self):
-        """Test that both registration files are downloaded into the subject."""
-        task = self.make_task()
-        task.one.get_details.return_value = {"lab": "cortexlab"}
-        task.one.alyx._par.HTTP_DATA_SERVER = "https://data.server"
-
-        def copy_fixture(urls: list[str], target_dir: Path) -> list[Path]:
-            """Stand in for the download, copying the fixture files the URLs name."""
-            return [
-                Path(shutil.copy(TRANSFORM_FIXTURE_PATH / url.rsplit("/", 1)[-1], target_dir))
-                for url in urls
-            ]
-
-        task.one.alyx.download_file.side_effect = copy_fixture
+        """Test that both registration files are downloaded into the reference session."""
+        task = self.make_downloading_task()
         local_folder = task.ensure_local_reference_session_histology_transform()
 
-        self.assertEqual(task.reference_data_loader.histology_transform.path, local_folder)
-        self.assertEqual(self.ref_session_path.parents[1], local_folder.parents[1])
+        # kept with the histology, in the reference collection
+        self.assertEqual(self.transform_folder, local_folder)
         self.assertTrue(task.reference_data_loader.histology_transform.usable())
         remote_folder = (
             "https://data.server/histology/cortexlab/SP000/downsampledStacks_25/ARA2sample/"
@@ -545,8 +589,21 @@ class TestStaging(AlignmentTestCase):
                 remote_folder + "brainregister-affine_downsampled-to-sample.txt",
                 remote_folder + "brainregister-bspline_downsampled-to-sample.txt",
             ],
-            task.one.alyx.download_file.call_args[0][0],
+            [c[0][0] for c in task.one.alyx.download_file.call_args_list],
         )
+        self.assert_no_download_left_over()
+
+    def test_histology_transform_missing_on_the_server(self):
+        """Test that a 404 raises FileNotFoundError and leaves no partial folder behind."""
+        task = self.make_downloading_task()
+        task.one.alyx.download_file.side_effect = HTTPError(
+            "https://data.server/histology/...", 404, "Not Found", {}, None
+        )
+
+        with self.assertRaises(FileNotFoundError):
+            task.ensure_local_reference_session_histology_transform()
+        self.assertFalse(task.reference_data_loader.histology_transform.available())
+        self.assert_no_download_left_over()
 
     #
     # without a reference session there is nothing to stage
