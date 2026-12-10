@@ -858,7 +858,7 @@ class TestProcessing(AlignmentTestCase):
             self.assertEqual((n_pixels, 3), coordinates["mlapdv"].shape)
             self.assertFalse(np.isnan(coordinates["mlapdv"]).any())
 
-    def align_without_corrections(self, task: MesoscopeFOVAlignment):
+    def align_without_corrections(self, task: MesoscopeFOVAlignment, **corrections):
         """Run `align_FOVs` with every correction off, against a stand-in atlas.
 
         The surface projection keeps each point where it is, and the step into the brain records
@@ -868,6 +868,8 @@ class TestProcessing(AlignmentTestCase):
         ----------
         task : MesoscopeFOVAlignment
             The task to align.
+        **corrections : dict
+            Corrections to switch on after all, e.g. `lateral_correct=True`.
 
         Returns
         -------
@@ -894,7 +896,13 @@ class TestProcessing(AlignmentTestCase):
             mock.patch("mpci.alignment.task.project_down_from_surface", side_effect=step_down),
         ):
             projection = task.align_FOVs(
-                use_histology=False, lateral_correct=False, tilt_correct=False, debug=True
+                **{
+                    "use_histology": False,
+                    "lateral_correct": False,
+                    "tilt_correct": False,
+                    "debug": True,
+                }
+                | corrections
             )
         return projection, depths
 
@@ -953,6 +961,27 @@ class TestProcessing(AlignmentTestCase):
         remove_surface_points(self.session_path)
         projection, depths = self.align_without_corrections(task)
         self.assert_depths(projection, depths, 150.0)
+
+    def test_align_FOVs_does_not_register_the_reference_session_onto_itself(self):
+        """Test that the reference session is taken as it is, as its own reference frame."""
+        task = self.make_task(reference_session_path=self.session_path)
+        with mock.patch.object(task, "register_reference_stacks") as register_mock:
+            corrected, _ = self.align_without_corrections(task, lateral_correct=True)
+        register_mock.assert_not_called()
+
+        # the same coordinates as without the correction
+        uncorrected, _ = self.align_without_corrections(task)
+        for index, in_brain in corrected.coordinates["in_brain"].items():
+            np.testing.assert_array_equal(uncorrected.coordinates["in_brain"][index], in_brain)
+
+    def test_align_FOVs_registers_any_other_session(self):
+        """Test that a session other than the reference session is registered onto it."""
+        task = self.make_task()
+        with mock.patch.object(
+            task, "register_reference_stacks", return_value=EuclideanTransform()
+        ) as register_mock:
+            self.align_without_corrections(task, lateral_correct=True)
+        register_mock.assert_called_once()
 
     def test_align_FOVs_writes_nothing_to_alyx(self):
         """Test that align_FOVs only computes, even on a task that registers."""

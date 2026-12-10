@@ -20,7 +20,7 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import gaussian_filter
 
 import tifffile
-from skimage.transform import ProjectiveTransform
+from skimage.transform import EuclideanTransform, ProjectiveTransform
 
 from one.api import ONE
 import one.alf.io as alfio
@@ -248,6 +248,17 @@ class MesoscopeFOVAlignment(MesoscopeTask):
     # Each method below guarantees that the matching `available()` of `reference_data_loader`
     # is true once it returns, or raises.
     #
+
+    @property
+    def is_reference_session(self) -> bool:
+        """bool: whether this session is its own reference session.
+
+        The reference session is the one whose reference stack was aligned to the histology.
+        """
+        return (
+            self.ref_session_path is not None
+            and self.ref_session_path.session_parts == self.session_path.session_parts
+        )
 
     def _assert_reference_session(self, what: str) -> None:
         """Raise if no reference session is available for whatever is about to be reached.
@@ -726,10 +737,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             # the center and the brain normal are the same for every session of the subject, so
             # only the reference session, whose histology they come from, writes them to Alyx.
             # The projection's normal was taken at this same center
-            is_reference_session = (
-                self.ref_session_path.session_parts == self.session_path.session_parts
-            )
-            if self.register_data and is_reference_session:
+            if self.register_data and self.is_reference_session:
                 self.register_subject_craniotomy(
                     ref_image_meta, center_mlap, self.projection.plane.normal
                 )
@@ -1494,12 +1502,18 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                 image.coordinates["um_corrected"] = um_corrected
 
         if lateral_correct:
-            _logger.info("Applying lateral correction by registering reference stacks")
-            # get the transform for session to session correction
-            ref_transform = self.register_reference_stacks(
-                self.data_loader.reference_stack.path(),
-                self.ensure_local_reference_session_reference_stack(),
-            )
+            if self.is_reference_session:
+                # the reference session's pixels already are in the reference frame: registering
+                # its stack onto itself would only add an estimation error
+                _logger.info("This is the reference session: no lateral correction needed")
+                ref_transform = EuclideanTransform()
+            else:
+                _logger.info("Applying lateral correction by registering reference stacks")
+                # get the transform for session to session correction
+                ref_transform = self.register_reference_stacks(
+                    self.data_loader.reference_stack.path(),
+                    self.ensure_local_reference_session_reference_stack(),
+                )
 
         if use_histology:
             _logger.info(
