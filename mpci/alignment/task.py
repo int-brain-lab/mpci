@@ -797,7 +797,8 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         for i, row in fov_map.iterrows():
             fov_name = row["fov_name"]
             alf_path = self.session_path.joinpath("alf", fov_name)
-            alf_path.mkdir(parents=True, exist_ok=True)
+            if self.write_outputs:
+                alf_path.mkdir(parents=True, exist_ok=True)
 
             # mpciMeanImage.mlapdv
             filepath = alf_path / to_alf(

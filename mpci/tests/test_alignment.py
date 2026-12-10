@@ -1513,6 +1513,22 @@ class TestProcessing(AlignmentTestCase):
 
         self.assertEqual(before, self.metadata_on_disk())
 
+    def test_run_without_write_outputs_creates_no_folder(self):
+        """Test that a dry run creates no FOV folder, and lists the files it would write."""
+        task = self.make_task(write_outputs=False)
+        self.atlas.get_labels.return_value = np.ones((N_PX_PER_FOV, N_PX_PER_FOV), dtype=int)
+        corrections = {"use_histology": False, "lateral_correct": False, "tilt_correct": True}
+        with (
+            mock.patch.object(task, "infer_possible_corrections", return_value=corrections),
+            mock.patch.object(task, "align_FOVs", return_value=fake_projection()),
+        ):
+            outputs = task._run()
+
+        self.assertEqual([], list(self.session_path.joinpath("alf").iterdir()))
+        # one metadata file plus an MLAPDV and a brain location dataset per FOV
+        self.assertEqual(1 + 2 * N_FOV, len(outputs))
+        self.assertFalse(any(path.exists() for path in outputs if "alf" in path.parts))
+
     def test_run_records_the_craniotomy_center_without_a_cache(self):
         """Test that a HISTOLOGY run records the center it finds in the histology.
 
