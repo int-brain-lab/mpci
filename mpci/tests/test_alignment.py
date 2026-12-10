@@ -1376,6 +1376,22 @@ class TestAlyx(AlignmentTestCase):
         self.assertEqual([0, 1, 2, 4, 7], location["brain_region"])
         self.assertEqual([2317.2, 2862.7, 2317.3, 2862.7], location["x"])
 
+    def test_register_fovs_refuses_corners_without_a_location(self):
+        """Test that a NaN corner stops the registration before anything is sent to Alyx."""
+        task = self.make_task(write_outputs=True, register_data=True)
+        meta = task.data_loader.raw_imaging_metadata.load()
+        for fov in meta["FOV"]:
+            fov["MLAPDV"] = {"histology": dict(MLAPDV_CORNERS)}
+        # one FOV with two corners where the histology has no value
+        meta["FOV"][1]["MLAPDV"]["histology"]["topLeft"] = [float("nan")] * 3
+        meta["FOV"][1]["MLAPDV"]["histology"]["bottomRight"] = [2862.7, float("nan"), -679.4]
+
+        with mock.patch.object(task.one.alyx, "rest") as rest_mock:
+            with self.assertRaisesRegex(ValueError, "FOV_01: topLeft, bottomRight") as context:
+                task.register_fovs(meta, Provenance.HISTOLOGY)
+            rest_mock.assert_not_called()
+        self.assertIn("Nothing was sent to Alyx", str(context.exception))
+
     def test_register_fovs_live(self):
         """Test the Alyx calls the FOV registration makes when `register_data` is on.
 

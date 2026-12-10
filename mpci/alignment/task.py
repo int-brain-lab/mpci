@@ -1819,7 +1819,30 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         list of dict
             A list of registered field of view entries from Alyx.
 
+        Raises
+        ------
+        ValueError
+            If a corner of any FOV has no location (NaN), checked before anything is sent.
         """
+        # a FOV's location on Alyx needs all four corners. A corner whose pixel the histology
+        # doesn't cover is NaN, which Alyx would only refuse after the FOVs were created, so all
+        # corners are checked before the first request
+        corners = ("topLeft", "topRight", "bottomLeft", "bottomRight")
+        missing = {}
+        for i, fov in enumerate(meta.get("FOV", [])):
+            location = fov["MLAPDV"][provenance.name.lower()]
+            nan_corners = [c for c in corners if not np.all(np.isfinite(location[c]))]
+            if nan_corners:
+                missing[f"FOV_{i:02}"] = nan_corners
+        if missing:
+            listing = "; ".join(f"{name}: {', '.join(cs)}" for name, cs in missing.items())
+            raise ValueError(
+                f"cannot register the FOVs of {self.session_path}: these corners have no "
+                f"{provenance.name} location ({listing}). Their coordinates are NaN, typically "
+                "because their pixels lie where the reference session's histology has no value, "
+                "and Alyx needs all four corners of a FOV. Nothing was sent to Alyx."
+            )
+
         alyx_fovs = []
         # Count the number of slices per stack ID: only register stacks that contain more than one
         # slice.
