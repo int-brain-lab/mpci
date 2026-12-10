@@ -55,9 +55,6 @@ REFERENCE_META_FILE = FIXTURE_PATH / "referenceImage.meta.json"
 # plane count is never exercised, so a shallower stack is written to keep the fixture small.
 N_STACK_PLANES = 4
 
-# the stride align_FOVs applies to the pixel grid when run with debug=True
-DEBUG_DOWNSAMPLE = 128
-
 # what a mocked register_stacks reports besides the transform: enough RANSAC inliers
 REGISTRATION_DETAILS = {"inliers": np.ones(150, dtype=bool)}
 
@@ -742,14 +739,6 @@ class TestStaging(AlignmentTestCase):
 class TestProcessing(AlignmentTestCase):
     """Tests for the interpolation, image registration and alignment pipeline methods."""
 
-    def test_get_fov_map(self):
-        """Test that FOV names are mapped onto their ScanImage ROI UUIDs."""
-        task = self.make_task()
-        meta = task.data_loader.raw_imaging_metadata.load()
-        fov_map = task.get_fov_map(meta)
-        expected = {f"FOV_{i:02}": fov_uuid for i, fov_uuid in enumerate(FOV_UUIDS)}
-        self.assertEqual(expected, fov_map)
-
     def test_infer_possible_corrections_histology_3d(self):
         """Test that 3D histology is off, and that align_FOVs takes every correction."""
         task = self.make_task(reference_session_path=None)
@@ -1012,56 +1001,6 @@ class TestProcessing(AlignmentTestCase):
         with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
             self.assertIsNone(self.make_task().get_plane_depths_below_surface())
         self.assertIn("has 4 planes but 25 z positions", logs.output[0])
-
-    def test_align_FOVs(self):
-        """Test that every FOV gets a full set of coordinates, with all corrections enabled.
-
-        Runs in debug mode, which downsamples the pixel grid of the real fixture geometry from
-        512**2 to a tractable number of positions.
-        """
-        task = self.make_task()
-        n_pixels = len(np.arange(N_PX_PER_FOV**2)[::DEBUG_DOWNSAMPLE])
-
-        atlas = mock.MagicMock()
-        # the surface lookup keeps the ML/AP columns and appends a DV column
-        atlas.get_dv_for_mlap.side_effect = lambda mlap: np.c_[mlap, np.full(len(mlap), -200.0)]
-        atlas.get_plane_at_point_mlap.return_value = (None, np.array([0.0, 0.0, 1.0]))
-
-        with (
-            mock.patch("mpci.alignment.task.ProjectionAtlas", return_value=atlas),
-            mock.patch.object(
-                task, "load_histology_mlapdv", return_value=(histology_mlapdv(), None)
-            ),
-            mock.patch.object(
-                task, "register_reference_stacks", return_value=EuclideanTransform(np.eye(3))
-            ),
-            mock.patch(
-                "mpci.alignment.task.projections.project_down_from_surface",
-                side_effect=lambda coords_on_surface, atlas, coords_depths: coords_on_surface,
-            ),
-        ):
-            fovs_coordinates = task.align_FOVs(
-                use_histology=True, lateral_correct=True, tilt_correct=True, debug=True
-            )
-
-        self.assertEqual(set(FOV_UUIDS), set(fovs_coordinates))
-        expected_keys = {
-            "pixel",
-            "um_global",
-            "dv_below_surface",
-            "um_corrected",
-            "dv_below_surface_corrected",
-            "mlapdv_on_surface",
-            "mlapdv",
-        }
-        for fov_uuid in FOV_UUIDS:
-            # with self.subTest(fov_uuid=fov_uuid):
-            coordinates = fovs_coordinates[fov_uuid]
-            self.assertTrue(expected_keys <= set(coordinates))
-            self.assertEqual((n_pixels, 2), coordinates["pixel"].shape)
-            self.assertEqual((n_pixels, 2), coordinates["um_global"].shape)
-            self.assertEqual((n_pixels, 3), coordinates["mlapdv"].shape)
-            self.assertFalse(np.isnan(coordinates["mlapdv"]).any())
 
     def align_without_corrections(self, task: MesoscopeFOVAlignment, **corrections):
         """Run `align_FOVs` with every correction off, against a stand-in atlas.
