@@ -9,7 +9,8 @@ The registration finds a single 2D transform for the whole stack, in pixel coord
 2. ORB keypoints are detected per plane and matched by Hamming distance with a cross check,
    keeping the best half of the matches (at least 10)
 3. the matches of all planes are pooled, and RANSAC fits one euclidean or affine transform
-   to them, discarding outliers
+   to them, discarding outliers; its sampling is seeded, so the same stacks give the same
+   transform
 
 The returned transform maps coordinates of the moving stack onto the reference stack;
 `apply_transform` warps every plane with it, and `evaluate` scores an alignment by the
@@ -55,6 +56,7 @@ def register_stacks(
     ref_image_stack: np.ndarray,
     transform_type: Literal["euclidean", "affine"] = "euclidean",
     return_details: bool = False,
+    rng: int | np.random.Generator | None = 0,
 ) -> sktransform.ProjectiveTransform | tuple[sktransform.ProjectiveTransform, dict]:
     """Find a 2D transform mapping image_stack -> ref_image_stack from features of all z-planes.
 
@@ -63,6 +65,9 @@ def register_stacks(
     image_stack, ref_image_stack : ndarray, shape (Z, Y, X)
         Assumes plane z in moving corresponds to plane z in reference.
     transform_type : {'euclidean', 'affine'}
+    rng : int, numpy.random.Generator or None
+        The seed or generator of the RANSAC sampling. The default fixed seed makes the same
+        stacks give the same transform; None draws a different sample on every call.
 
     Returns
     -------
@@ -119,6 +124,7 @@ def register_stacks(
         min_samples=3,
         residual_threshold=2.0,
         max_trials=2000,
+        rng=rng,
     )
     # print(f"{inliers.sum()}/{len(inliers)} inliers across all planes")
     if return_details:
