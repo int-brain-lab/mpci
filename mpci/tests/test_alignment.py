@@ -178,6 +178,22 @@ def place_craniotomy_circle(session_path: Path, pixel: tuple[int, int]) -> None:
     path.write_text(json.dumps(meta))
 
 
+def remove_surface_points(session_path: Path) -> None:
+    """Remove the brain surface points from both of a fixture session's sources.
+
+    Parameters
+    ----------
+    session_path : pathlib.Path
+        Session written by `write_session_fixture`, whose points file is deleted and whose
+        reference stack metadata loses its points.
+    """
+    reference_meta_path(session_path).with_name("referenceImage.points.json").unlink()
+    path = reference_meta_path(session_path)
+    meta = json.loads(path.read_text())
+    del meta["points"]
+    path.write_text(json.dumps(meta))
+
+
 def drop_cached_center(session_path: Path) -> None:
     """Remove the craniotomy center an earlier run cached in a fixture session's metadata.
 
@@ -748,42 +764,135 @@ class TestProcessing(AlignmentTestCase):
         # register_data is off, so nothing is written back to Alyx
         surgery_mock.assert_not_called()
 
-    def test_align_FOVs_fallback(self):
-        """Test that FOVs still get surface coordinates with every correction switched off.
+    def align_without_corrections(self, task: MesoscopeFOVAlignment):
+        """Run `align_FOVs` with every correction off, against a stand-in atlas.
 
-        This is what a session whose data supports no correction is aligned with: the plain
-        projection onto the atlas surface, and no depth below it.
+        The surface projection keeps each point where it is, and the step into the brain records
+        the depth it was given, so that a test can check which depths the FOVs got.
 
-        Runs in debug mode, which downsamples the pixel grid of the real fixture geometry from
-        512**2 to a tractable number of positions.
+        Parameters
+        ----------
+        task : MesoscopeFOVAlignment
+            The task to align.
+
+        Returns
+        -------
+        plane2brain.projections.Projection
+            What `align_FOVs` returned.
+        list
+            The depth handed to the step into the brain, one entry per FOV.
         """
-        task = self.make_task()
-        n_pixels = len(np.arange(N_PX_PER_FOV**2)[::DEBUG_DOWNSAMPLE])
-
         atlas = mock.MagicMock()
         atlas.get_dv_for_mlap.side_effect = lambda mlap: np.c_[mlap, np.full(len(mlap), -200.0)]
-        atlas.get_plane_at_point_mlap.return_value = (None, np.array([0.0, 0.0, 1.0]))
+        atlas.get_plane_at_point_mlap.return_value = mock.Mock(normal=np.array([0.0, 0.0, 1.0]))
+        depths = []
+
+        def step_down(on_surface, atlas, depth):
+            depths.append(depth)
+            return on_surface
 
         with (
             mock.patch("mpci.alignment.task.ProjectionAtlas", return_value=atlas),
             mock.patch(
-                "mpci.alignment.task.projections.project_coords_onto_atlas_surface",
-                # the projection turns (ml, ap) into (ml, ap, dv) on the atlas surface
-                side_effect=lambda coords, **kwargs: np.c_[coords, np.full(len(coords), -200.0)],
+                "mpci.alignment.task.project_onto_surface",
+                side_effect=lambda on_plane, atlas, normal: on_plane,
             ),
+            mock.patch("mpci.alignment.task.project_down_from_surface", side_effect=step_down),
         ):
-            fovs_coordinates = task.align_FOVs(
+            projection = task.align_FOVs(
                 use_histology=False, lateral_correct=False, tilt_correct=False, debug=True
             )
+        return projection, depths
 
-        self.assertEqual(set(FOV_UUIDS), set(fovs_coordinates))
-        for fov_uuid in FOV_UUIDS:
-            coordinates = fovs_coordinates[fov_uuid]
-            self.assertEqual({"pixel", "um_global", "mlapdv_on_surface"}, set(coordinates))
-            self.assertEqual((n_pixels, 2), coordinates["pixel"].shape)
-            self.assertEqual((n_pixels, 2), coordinates["um_global"].shape)
-            self.assertEqual((n_pixels, 3), coordinates["mlapdv_on_surface"].shape)
-            self.assertFalse(np.isnan(coordinates["mlapdv_on_surface"]).any())
+    def assert_depths(self, projection, depths: list, expected: float) -> None:
+        """Assert that every FOV was stepped into the brain by the expected depth.
+
+        Parameters
+        ----------
+        projection : plane2brain.projections.Projection
+            What `align_FOVs` returned.
+        depths : list
+            The depths `align_without_corrections` recorded.
+        expected : float
+            The depth every pixel should have, in µm.
+        """
+        # plane2brain keeps the depth as one value per pixel
+        self.assertEqual(N_FOV, len(depths))
+        for depth, image in zip(depths, projection.plane.images):
+            np.testing.assert_array_equal(expected, depth)
+            np.testing.assert_array_equal(expected, image.depth_below_surface)
+        for in_brain in projection.coordinates["in_brain"].values():
+            self.assertFalse(np.isnan(in_brain).any())
+
+    def test_align_FOVs_without_surface_points(self):
+        """Test that a session without brain surface points has no depth unless given one."""
+        remove_surface_points(self.session_path)
+        task = self.make_task()
+
+        with self.assertRaisesRegex(ValueError, "depth_below_surface_um"):
+            self.align_without_corrections(task)
+
+    def test_align_FOVs_with_placeholder_surface_points(self):
+        """Test that the empty placeholders the GUI saves when nothing was picked are no points."""
+        remove_surface_points(self.session_path)
+        reference_path = self.session_path / "raw_imaging_data_00" / "reference"
+        (reference_path / "referenceImage.points.json").write_text(
+            json.dumps({"range": [0, 3], "points": [{}, {}, {}]})
+        )
+        task = self.make_task()
+
+        with self.assertRaisesRegex(ValueError, "no brain surface points"):
+            self.align_without_corrections(task)
+
+    def test_align_FOVs_with_a_given_depth(self):
+        """Test that a depth given to the task places every FOV, with or without points.
+
+        Runs in debug mode, which projects a coarse grid of the fixture's FOVs.
+        """
+        task = self.make_task(depth_below_surface_um=150.0)
+
+        # the fixture has points, which the given depth replaces
+        with self.assertLogs("mpci.alignment.task", "WARNING"):
+            projection, depths = self.align_without_corrections(task)
+        self.assert_depths(projection, depths, 150.0)
+
+        remove_surface_points(self.session_path)
+        projection, depths = self.align_without_corrections(task)
+        self.assert_depths(projection, depths, 150.0)
+
+    def test_align_FOVs_with_a_given_depth_refuses_tilt_correct(self):
+        """Test that the tilt correction can't run, as the given depth replaces the points."""
+        task = self.make_task(depth_below_surface_um=150.0)
+        with self.assertRaisesRegex(ValueError, "tilt_correct"):
+            task.align_FOVs(use_histology=False, lateral_correct=False, tilt_correct=True)
+
+    def test_align_FOVs_with_invalid_surface_points(self):
+        """Test that brain surface points that are there but invalid raise, not fall back."""
+        remove_surface_points(self.session_path)
+        # points without the stack plane they were picked on
+        points = [{"coords": [0.2, 0.2]}, {"coords": [0.5, 0.8]}, {"coords": [0.8, 0.3]}]
+        reference_path = self.session_path / "raw_imaging_data_00" / "reference"
+        (reference_path / "referenceImage.points.json").write_text(json.dumps({"points": points}))
+        task = self.make_task()
+
+        with self.assertRaisesRegex(ValueError, "stack_idx"):
+            self.align_without_corrections(task)
+
+    def test_infer_possible_corrections_surface_points(self):
+        """Test that the tilt correction is possible with points, valid or not, and no given depth.
+
+        Points that are there but invalid have to reach align_FOVs and raise there, rather than
+        make the session look like one without points.
+        """
+        task = self.make_task(reference_session_path=None)
+        self.assertTrue(task.infer_possible_corrections()["tilt_correct"])
+
+        # a given depth replaces the points, and with them the tilt
+        given = self.make_task(reference_session_path=None, depth_below_surface_um=150.0)
+        self.assertFalse(given.infer_possible_corrections()["tilt_correct"])
+
+        remove_surface_points(self.session_path)
+        self.assertFalse(task.infer_possible_corrections()["tilt_correct"])
 
     def test_run_estimate(self):
         """Test the full task for an ESTIMATE run, i.e. without histology available."""

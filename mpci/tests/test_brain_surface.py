@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from mpci.alignment.brain_surface import get_brain_surface_normal
+from mpci.loaders.local import BrainSurfacePoints
 
 
 class _ImageToMicrons:
@@ -24,10 +25,11 @@ class TestCorticalDepth(unittest.TestCase):
         ]
         self.meta = {"scanImageParams": {"hStackManager": {"zs": [-300.0, -275.0, -250.0]}}}
 
-    def fit(self, cortical_depth=0.0):
-        return get_brain_surface_normal(
-            self.points, self.meta, _ImageToMicrons(), cortical_depth=cortical_depth
+    def fit(self, cortical_depth=0.0, points=None):
+        record = BrainSurfacePoints(
+            points=points or self.points, cortical_depth=cortical_depth, source="file"
         )
+        return get_brain_surface_normal(record, self.meta, _ImageToMicrons())
 
     def test_cortical_depth_moves_the_surface_up(self):
         """The points lie `cortical_depth` below the surface: the plane moves up, not tilts."""
@@ -41,6 +43,12 @@ class TestCorticalDepth(unittest.TestCase):
         """Without a depth, dv_avg is the mean dv (negated z) of the points' planes."""
         _, _, dv = self.fit()
         self.assertAlmostEqual(dv, np.mean([300.0, 300.0, 275.0]))
+
+    def test_a_plane_the_stack_does_not_have(self):
+        """A point picked on a plane beyond the stack can't be placed in depth."""
+        points = [dict(self.points[0], stack_idx=3)] + self.points[1:]
+        with self.assertRaisesRegex(ValueError, "3 planes"):
+            self.fit(points=points)
 
 
 if __name__ == "__main__":

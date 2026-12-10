@@ -103,6 +103,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         interpolation_sigma: float = 25,
         histology_atlas_resolution: Literal[10, 25, 50] = 25,
         projection_atlas_resolution: Literal[10, 25, 50] = 25,
+        depth_below_surface_um: float | None = None,
         write_outputs: bool = False,  # for now safety first. FIXME change this eventually
         register_data: bool = False,  # for now safety first. FIXME change this eventually
         debug: bool = False,
@@ -134,6 +135,12 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             Atlas resolution, in μm, used for histology-based MLAPDV lookups. Default is 25.
         projection_atlas_resolution : {10, 25, 50}, optional
             Atlas resolution, in μm, used for the surface projection atlas. Default is 25.
+        depth_below_surface_um : float, optional
+            Depth below the brain surface, in µm, to place every FOV at, instead of the depth
+            measured against the brain surface points. For sessions without usable points,
+            whose depth is known otherwise. It replaces the points altogether, so the tilt
+            correction is not possible with it. If not given, the depth comes from the points,
+            and a session without them cannot be aligned.
         write_outputs : bool, optional
             If True, write the output datasets to disk. Default is False.
         register_data : bool, optional
@@ -190,6 +197,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         self.write_outputs = write_outputs
         self.register_data = register_data
         self.debug = debug
+        self.depth_below_surface_um = depth_below_surface_um
 
         # backups live outside any session tree, so that no glob over a session can pick them
         # up; where that is depends on where the task runs
@@ -1139,8 +1147,14 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             "tilt_correct": False,
         }
 
-        # the tilt is corrected against the brain surface, so its points are all it takes
-        corrections["tilt_correct"] = self.data_loader.brain_surface_points.usable()
+        # the tilt is corrected against the brain surface, so its points are all it takes,
+        # unless a depth given to the task replaces them. Whether they are valid is not asked
+        # here: points that are there but invalid make align_FOVs raise, rather than turn into
+        # a session without points
+        corrections["tilt_correct"] = (
+            self.depth_below_surface_um is None
+            and self.data_loader.brain_surface_points.available()
+        )
         _logger.debug("tilt correction usable: %s", corrections["tilt_correct"])
 
         if self.reference_data_loader is None:
@@ -1206,7 +1220,8 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             If True, look up atlas ML/AP coordinates via the reference session's histology.
             If False, project onto the atlas surface along the brain normal instead, which
             assumes the optical axis and the brain normal to be aligned. Either way, depth
-            below the surface is resolved separately, from the brain surface points.
+            below the surface is resolved separately: from the brain surface points, or as
+            `depth_below_surface_um` if the task was given one.
         histology_3d : bool
             If True, keep all three coordinates of each pixel's histology surface point, step
             it into the brain along the optical axis inside the subject's histology sample, and
@@ -1217,10 +1232,10 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             If True, correct for the session-to-session lateral shift by registering this
             session's reference stack onto the reference session's.
         tilt_correct : bool
-            If True, resolve depth below the brain surface from the reference stack's brain
-            surface points, and correct the apparent x/y/z shifts the tilt between the imaging
-            plane and that surface causes. Without the points neither is defined, so this
-            governs both.
+            If True, correct the apparent x/y/z shifts that the tilt between the imaging plane
+            and the brain surface causes, which gives each pixel its own depth below the
+            surface. Needs the brain surface points, so it cannot be combined with
+            `depth_below_surface_um`. If False, each FOV keeps one depth.
         debug : bool
             If True, project a coarse pixel grid of the same extent, see `coarsen_image`.
 
@@ -1235,12 +1250,20 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         Raises
         ------
         ValueError
-            If `histology_3d` is set without `use_histology` or without `tilt_correct`.
+            If `histology_3d` is set without `use_histology` or without `tilt_correct`; if
+            `tilt_correct` is set while the task was given `depth_below_surface_um`; if the task
+            was given no depth and the session has no brain surface points; or if its points are
+            invalid.
         """
         if histology_3d and not use_histology:
             raise ValueError("histology_3d needs use_histology")
         if histology_3d and not tilt_correct:
             raise ValueError("histology_3d needs tilt_correct, for the surface normal and depth")
+        if tilt_correct and self.depth_below_surface_um is not None:
+            raise ValueError(
+                "tilt_correct needs the brain surface points, which depth_below_surface_um "
+                "replaces"
+            )
         _logger.info(
             "Aligning FOVs for %s (use_histology=%s, lateral_correct=%s, tilt_correct=%s, "
             "debug=%s)",
@@ -1283,38 +1306,51 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             dims=IBL_MESOSCOPE_DEFINITIONS["scanimage_dimensions"],
         )
 
-        # adding depth below surface information to the images, if possible
-        if self.data_loader.brain_surface_points.usable():
-            brain_surface_points = self.data_loader.brain_surface_points.load()
+        # the depth below the surface: given to the task, or measured against the brain surface
+        # fitted to the points picked on the reference stack. Without either it is undefined
+        surface_points = self.data_loader.brain_surface_points
+        if self.depth_below_surface_um is not None:
+            if surface_points.available():
+                _logger.warning(
+                    "every FOV of %s is placed %s µm below the surface as given, rather than "
+                    "at the depth measured against its brain surface points",
+                    self.session_path,
+                    self.depth_below_surface_um,
+                )
+            else:
+                _logger.info(
+                    "every FOV of %s is placed %s µm below the surface as given",
+                    self.session_path,
+                    self.depth_below_surface_um,
+                )
+            fov_map["depth_below_surface"] = float(self.depth_below_surface_um)
+        else:
+            if not surface_points.available():
+                raise ValueError(
+                    f"no brain surface points for {self.session_path}, so the depth below the "
+                    "surface is undefined: pick the points in the GUI, or give the task "
+                    "depth_below_surface_um"
+                )
+            # points that are there but invalid raise here
+            brain_surface_points = surface_points.load()
+            surface_points.validate(brain_surface_points)
             # this normal is expressed in the coordinate system of the reference stack
             p_surface, n_surface, dv_avg = brain_surface.get_brain_surface_normal(
                 brain_surface_points,
                 ref_img_meta=ref_img_meta,
                 coordinate_systems_ref=ref_image.coordinate_systems,
-                cortical_depth=self.data_loader.brain_surface_points.load_cortical_depth(),
             )
             # dv_avg is negated stack z, while the FOVs' z is raw ScanImage z, which grows with
             # depth: their sum is the depth below the (level) surface, positive below it
             fov_map["depth_below_surface"] = fov_map["z"] + dv_avg
 
-            # additionally set this depth to the image objects
-            # for convenient use in projections later
-            for i, row in fov_map.iterrows():
-                images[row["index"]].depth_below_surface = row["depth_below_surface"]
+        # additionally set this depth to the image objects
+        # for convenient use in projections later
+        for i, row in fov_map.iterrows():
+            images[row["index"]].depth_below_surface = row["depth_below_surface"]
 
-        # the brain surface points are what depth below the surface is measured against, so
-        # they resolve the depth and the tilt around it in one go
         if tilt_correct:
             _logger.info("Applying tilt correction from brain surface points")
-            brain_surface_points = self.data_loader.brain_surface_points.load()
-            # this normal is expressed in the coordinate system of the reference stack
-            p_surface, n_surface, _ = brain_surface.get_brain_surface_normal(
-                brain_surface_points,
-                ref_img_meta=ref_img_meta,
-                coordinate_systems_ref=ref_image.coordinate_systems,
-                cortical_depth=self.data_loader.brain_surface_points.load_cortical_depth(),
-            )
-
             # correct each image for the tilt between the brain surface and the optical axis,
             # which shifts its pixels in x/y and refines their depth below the surface
             for _, row in fov_map.iterrows():

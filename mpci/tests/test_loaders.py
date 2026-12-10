@@ -11,6 +11,7 @@ The metadata fixtures in `fixtures/alignment` are the real files of
 than copied, and deliberately tiny, as no test depends on its size.
 """
 
+import dataclasses
 import json
 import shutil
 import tempfile
@@ -23,6 +24,7 @@ import tifffile
 from ibl_brain_transforms.transforms import Atlas2Sample
 
 from mpci.loaders.local import (
+    BrainSurfacePoints,
     HISTOLOGY_FILENAME,
     HISTOLOGY_TRANSFORM_FOLDER,
     RAW_IMAGING_METADATA_FILENAME,
@@ -56,7 +58,7 @@ LOADED_TYPES = {
     "raw_imaging_metadata": dict,
     "reference_stack": np.ndarray,
     "reference_stack_metadata": dict,
-    "brain_surface_points": list,
+    "brain_surface_points": BrainSurfacePoints,
     "histology": np.ndarray,
 }
 DATA_SOURCES = tuple(LOADED_TYPES)
@@ -250,6 +252,10 @@ class TestSourceTrio(LoaderTestCase):
     def test_validators_reject_malformed_data(self):
         """Test that each validator rejects the ways its data can be unusable."""
         three_points = [{"stack_idx": 0, "coords": [0.0, 0.0]}] * 3
+
+        def points(raw):
+            return BrainSurfacePoints(points=raw, cortical_depth=0.0, source="file")
+
         cases = [
             ("raw_imaging_metadata", "no ScanImage metadata", {}, KeyError),
             ("reference_stack", "not a stack of planes", np.zeros((4, 4)), ValueError),
@@ -261,9 +267,19 @@ class TestSourceTrio(LoaderTestCase):
                 {"rawScanImageMeta": {}, "centerMM": {}},
                 KeyError,
             ),
-            ("brain_surface_points", "too few for a plane", three_points[:2], ValueError),
-            ("brain_surface_points", "no stack index", [{"coords": [0.0, 0.0]}] * 3, ValueError),
-            ("brain_surface_points", "no pair of coords", [{"stack_idx": 0}] * 3, ValueError),
+            ("brain_surface_points", "too few for a plane", points(three_points[:2]), ValueError),
+            (
+                "brain_surface_points",
+                "no stack index",
+                points([{"coords": [0.0, 0.0]}] * 3),
+                ValueError,
+            ),
+            (
+                "brain_surface_points",
+                "no pair of coords",
+                points([{"stack_idx": 0}] * 3),
+                ValueError,
+            ),
             ("histology", "not (h, w, 3)", np.zeros((4, 4, 2), "uint16"), ValueError),
             ("histology", "not two dimensional", np.zeros((4, 3), "uint16"), ValueError),
             ("histology", "not atlas indices", np.zeros(HISTOLOGY_SHAPE), ValueError),
@@ -404,20 +420,85 @@ class TestBrainSurfacePoints(LoaderTestCase):
     def test_preference_decides_when_they_disagree(self):
         """Test that `prefer` picks the source when both exist with different contents."""
         expected = self.points_from_metadata_differing()
-        self.assertEqual(expected, self.source.load(prefer="metadata"))
-        self.assertNotEqual(99, self.source.load()[0]["stack_idx"])  # the file is the default
-        self.assertNotEqual(expected, self.source.load(prefer="file"))
+        self.assertEqual(expected, self.source.load(prefer="metadata").points)
+        self.assertEqual("metadata", self.source.load(prefer="metadata").source)
+        self.assertNotEqual(99, self.source.load().points[0]["stack_idx"])  # the file by default
+        self.assertNotEqual(expected, self.source.load(prefer="file").points)
 
     def test_cortical_depth_comes_from_the_source_of_the_points(self):
         """Test that the logged depth follows the points' source, and is 0 when not logged."""
-        self.assertEqual(0.0, self.source.load_cortical_depth())
+        self.assertEqual(0.0, self.source.load().cortical_depth)
         record = {"points": self.source.load_from_file(), "cortical_depth": 20}
         self.points_file.write_text(json.dumps(record))
-        self.assertEqual(20.0, self.source.load_cortical_depth())
+        self.assertEqual(20.0, self.source.load().cortical_depth)
         # with disagreeing points, preferring the metadata takes its (unlogged) depth
         self.points_from_metadata_differing()
-        self.assertEqual(20.0, self.source.load_cortical_depth(prefer="file"))
-        self.assertEqual(0.0, self.source.load_cortical_depth(prefer="metadata"))
+        self.assertEqual(20.0, self.source.load(prefer="file").cortical_depth)
+        self.assertEqual(0.0, self.source.load(prefer="metadata").cortical_depth)
+
+    def test_cortical_depth_of_the_same_points_comes_from_either_source(self):
+        """Test that with the same points in both, the depth comes from whichever logged it."""
+        metadata_path = self.loader.reference_stack_metadata.path()
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["cortical_depth"] = 30
+        metadata_path.write_text(json.dumps(metadata))
+        self.assertNotIn("cortical_depth", json.loads(self.points_file.read_text()))
+        self.assertEqual(30.0, self.source.load(prefer="file").cortical_depth)
+
+    def test_points_record(self):
+        """Test that the record swaps the GUI's (x, y) coordinates to (row, column)."""
+        points = self.source.load()
+        self.assertEqual("file", points.source)
+        np.testing.assert_array_equal([p["stack_idx"] for p in points.points], points.stack_idx)
+        np.testing.assert_array_equal([p["coords"][::-1] for p in points.points], points.coords)
+
+    def test_placeholders_are_no_points(self):
+        """Test that the empty placeholders the GUI saves when nothing was picked don't count."""
+        self.remove_metadata_points()
+        self.points_file.write_text(json.dumps({"range": [0, 3], "points": [{}, {}, {}]}))
+        self.assertFalse(self.source.available_from_file())
+        self.assertFalse(self.source.available())
+        with self.assertRaises(ValueError):
+            self.source.load()
+
+    def test_placeholders_give_way_to_the_other_source(self):
+        """Test that a source holding only placeholders doesn't compete with real points.
+
+        Even where it is the preferred source: it counts as having no points, so the other
+        source is used, with the usual warning about a non-preferred source.
+        """
+        metadata_path = self.loader.reference_stack_metadata.path()
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["points"] = [{}, {}, {}]
+        metadata_path.write_text(json.dumps(metadata))
+        self.assertFalse(self.source.available_from_metadata())
+        with self.assertLogs(LOGGER_NAME, "WARNING"):
+            self.assertEqual("file", self.source.load(prefer="metadata").source)
+        with self.assertNoLogs(LOGGER_NAME, "WARNING"):
+            self.assertEqual("file", self.source.load().source)
+
+    def test_validate(self):
+        """Test that points which can't define the surface are refused."""
+        good = self.source.load()
+        self.source.validate(good)
+        broken = {
+            "too few points": dict(points=good.points[:2]),
+            "a point without stack_idx": dict(points=[{"coords": [0.1, 0.1]}] + good.points[1:]),
+            "a stack_idx of None": dict(
+                points=[{"coords": [0.1, 0.1], "stack_idx": None}] + good.points[1:]
+            ),
+            "a negative stack_idx": dict(
+                points=[{"coords": [0.1, 0.1], "stack_idx": -1}] + good.points[1:]
+            ),
+            "coords outside [0, 1]": dict(
+                points=[{"coords": [1.5, 0.1], "stack_idx": 0}] + good.points[1:]
+            ),
+            "a negative cortical depth": dict(cortical_depth=-10.0),
+        }
+        for case, change in broken.items():
+            with self.subTest(case):
+                with self.assertRaises(ValueError):
+                    self.source.validate(dataclasses.replace(good, **change))
 
     def remove_metadata_points(self) -> None:
         """Drop the points from the reference stack metadata, leaving only the file source."""
@@ -432,9 +513,9 @@ class TestBrainSurfacePoints(LoaderTestCase):
         self.assertFalse(self.source.available_from_file())
         self.assertTrue(self.source.available())
         with self.assertLogs(LOGGER_NAME, "WARNING"):
-            self.assertEqual(3, len(self.source.load(prefer="file")))
+            self.assertEqual(3, len(self.source.load(prefer="file").points))
         with self.assertNoLogs(LOGGER_NAME, "WARNING"):
-            self.assertEqual(3, len(self.source.load(prefer="metadata")))
+            self.assertEqual(3, len(self.source.load(prefer="metadata").points))
 
     def test_the_only_source_is_used_the_other_way_round(self):
         """Test the same when the metadata is the source that has no points."""
@@ -442,9 +523,9 @@ class TestBrainSurfacePoints(LoaderTestCase):
         self.assertFalse(self.source.available_from_metadata())
         self.assertTrue(self.source.available())
         with self.assertLogs(LOGGER_NAME, "WARNING"):
-            self.assertEqual(3, len(self.source.load(prefer="metadata")))
+            self.assertEqual(3, len(self.source.load(prefer="metadata").points))
         with self.assertNoLogs(LOGGER_NAME, "WARNING"):
-            self.assertEqual(3, len(self.source.load(prefer="file")))
+            self.assertEqual(3, len(self.source.load(prefer="file").points))
 
     def test_neither_source(self):
         """Test that the source reports absence and raises when neither holds points."""

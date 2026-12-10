@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -636,12 +637,66 @@ class ReferenceStackMetadataLoader(DataLoader):
                 raise KeyError(f"reference stack metadata has no '{key}'")
 
 
+def _has_points(record: dict) -> bool:
+    """Report whether a record holds brain surface points that were actually picked.
+
+    Parameters
+    ----------
+    record : dict
+        The points file's contents, or the reference stack metadata.
+
+    Returns
+    -------
+    bool
+        True if its 'points' hold at least one non-empty point. The GUI saves empty
+        placeholders, `[{}, {}, {}]`, when nothing was picked, and those don't count.
+    """
+    return any(point for point in record.get("points", ()))
+
+
+@dataclass(frozen=True)
+class BrainSurfacePoints:
+    """The brain surface points picked on a reference stack, as the GUI recorded them.
+
+    Attributes
+    ----------
+    points : list of dict
+        The picked points as stored: "stack_idx", the stack plane each was picked on, and
+        "coords", its position in the reference image relative to the image size, in (x, y)
+        order.
+    cortical_depth : float
+        Depth below the brain surface of the plane(s) the points were picked on, in µm. When
+        the reference stack does not reach the surface, the points are picked below it and the
+        GUI logs this depth; 0 means the points lie on the surface.
+    source : {'file', 'metadata'}
+        Where the points were read from.
+    """
+
+    points: list[dict]
+    cortical_depth: float
+    source: str
+
+    @property
+    def stack_idx(self) -> np.ndarray:
+        """numpy.ndarray: the stack plane each point was picked on, shape (n,)."""
+        return np.array([point["stack_idx"] for point in self.points], dtype=int)
+
+    @property
+    def coords(self) -> np.ndarray:
+        """numpy.ndarray: each point relative to the image size, as (row, column), shape (n, 2).
+
+        The GUI stores (x, y), so the order is swapped here.
+        """
+        return np.array([point["coords"][::-1] for point in self.points], dtype=float)
+
+
 class BrainSurfacePointsLoader(DataLoader):
     """The brain surface points picked on this session's reference stack.
 
     They come from either a dedicated points file or the reference stack metadata, so this
     loader reads through the metadata loader for the second source rather than reading it
-    itself.
+    itself. A source counts only if points were actually picked in it: the empty placeholders
+    the GUI saves when nothing was picked mean there are no points.
 
     Parameters
     ----------
@@ -686,14 +741,19 @@ class BrainSurfacePointsLoader(DataLoader):
         return find_file(self.data_path, "referenceImage.points.json")
 
     def available_from_file(self) -> bool:
-        """Report whether the dedicated brain surface points file is on disk.
+        """Report whether the dedicated points file holds brain surface points.
 
         Returns
         -------
         bool
-            True if exactly one `referenceImage.points.json` was found.
+            True if exactly one `referenceImage.points.json` was found, and points were picked
+            in it.
         """
-        return self._can_find(self.path)
+        try:
+            self._record_from_file()
+        except MISSING_DATA_ERRORS:
+            return False
+        return True
 
     def _record_from_file(self) -> dict:
         """Read the dedicated points file: 'points', and optionally 'cortical_depth'.
@@ -705,10 +765,10 @@ class BrainSurfacePointsLoader(DataLoader):
         ValueError
             If more than one points file exists.
         KeyError
-            If the file holds no points.
+            If the file holds no points, or only empty placeholders.
         """
         record = json.loads(self.path().read_text(encoding="utf-8"))
-        if "points" not in record:
+        if not _has_points(record):
             raise KeyError("points")
         return record
 
@@ -727,7 +787,7 @@ class BrainSurfacePointsLoader(DataLoader):
         ValueError
             If more than one points file exists.
         KeyError
-            If the file holds no points.
+            If the file holds no points, or only empty placeholders.
         """
         return self._record_from_file()["points"]
 
@@ -740,22 +800,26 @@ class BrainSurfacePointsLoader(DataLoader):
         Returns
         -------
         bool
-            True if the metadata could be read and holds a 'points' entry.
+            True if the metadata could be read, and points were picked in it.
         """
-        if not self.reference_stack_metadata.available():
+        try:
+            self._record_from_metadata()
+        except MISSING_DATA_ERRORS:
             return False
-        return "points" in self.reference_stack_metadata.load()
+        return True
 
     def _record_from_metadata(self) -> dict:
         """Read the reference stack metadata: 'points', and optionally 'cortical_depth'.
 
         Raises
         ------
+        FileNotFoundError
+            If there is no reference stack metadata.
         KeyError
-            If the metadata does not contain any points.
+            If the metadata holds no points, or only empty placeholders.
         """
         record = self.reference_stack_metadata.load()
-        if "points" not in record:
+        if not _has_points(record):
             raise KeyError("points")
         return record
 
@@ -770,7 +834,7 @@ class BrainSurfacePointsLoader(DataLoader):
         Raises
         ------
         KeyError
-            If the metadata does not contain any points.
+            If the metadata holds no points, or only empty placeholders.
         """
         return self._record_from_metadata()["points"]
 
@@ -780,30 +844,32 @@ class BrainSurfacePointsLoader(DataLoader):
         Returns
         -------
         bool
-            True if the points file or the reference stack metadata provides them.
+            True if points were picked in the points file or in the reference stack metadata.
         """
         return self.available_from_file() or self.available_from_metadata()
 
-    def _load_record(self, prefer: Literal["file", "metadata"]) -> dict:
-        """Pick the source of the brain surface points, and return all it holds about them.
+    def load(self, prefer: Literal["file", "metadata"] = "file") -> BrainSurfacePoints:
+        """Load the brain surface points and the depth below the surface they were picked at.
 
-        Both sources are tried. If they exist and their points disagree, `prefer` decides which
-        one wins; if only the non-preferred source exists, it is used and a warning is logged.
+        Both sources are tried. If both hold points and they disagree, `prefer` decides which
+        one is used; if only the non-preferred source holds points, it is used and a warning is
+        logged. The cortical depth comes from the same source as the points. Where both sources
+        hold the same points, it comes from whichever logged it, the preferred one first.
 
         Parameters
         ----------
         prefer : {'file', 'metadata'}
-            Source to use when both exist and their points differ.
+            Source to use when both hold points and they differ.
 
         Returns
         -------
-        dict
-            The chosen source's record: 'points', and 'cortical_depth' if it was logged.
+        BrainSurfacePoints
+            The points, their cortical depth (0 if none was logged) and their source.
 
         Raises
         ------
         ValueError
-            If neither source provides points, or if `prefer` is not a valid source.
+            If neither source holds points, or if `prefer` is not a valid source.
         """
         if prefer not in ("metadata", "file"):
             raise ValueError(f"invalid preference: {prefer}")
@@ -820,91 +886,84 @@ class BrainSurfacePointsLoader(DataLoader):
         if from_file is None and from_metadata is None:
             raise ValueError(f"no brain surface points found for {self.data_path}")
 
-        # only one source has them, so the preference does not get a say
         if from_file is None:
+            # only one source has them, so the preference does not get a say
             if prefer == "file":
                 _logger.warning("using metadata as a non-preferred source of brain surface points")
-            return from_metadata
-        if from_metadata is None:
+            record, source, cortical_depth = from_metadata, "metadata", None
+        elif from_metadata is None:
             if prefer == "metadata":
                 _logger.warning(
                     "using points.json file as a non-preferred source of brain surface points"
                 )
-            return from_file
+            record, source, cortical_depth = from_file, "file", None
+        elif from_file["points"] == from_metadata["points"]:
+            # the same points: the depth may have been logged in either source
+            preferred, other = (
+                (from_file, from_metadata) if prefer == "file" else (from_metadata, from_file)
+            )
+            record, source = from_file, "file"
+            cortical_depth = preferred.get("cortical_depth", other.get("cortical_depth"))
+        else:
+            record, source = (
+                (from_metadata, "metadata") if prefer == "metadata" else (from_file, "file")
+            )
+            cortical_depth = None
 
-        # both have them, and where their points agree the preference makes no difference
-        if from_file["points"] == from_metadata["points"]:
-            return from_file
-        return from_metadata if prefer == "metadata" else from_file
+        if cortical_depth is None:
+            cortical_depth = record.get("cortical_depth", 0)
+        return BrainSurfacePoints(
+            points=record["points"], cortical_depth=float(cortical_depth), source=source
+        )
 
-    def load(self, prefer: Literal["file", "metadata"] = "file") -> list[dict]:
-        """Load the brain surface points, from either the points file or the stack metadata.
+    def validate(self, brain_surface_points: BrainSurfacePoints) -> None:
+        """Check that the brain surface points can define the brain surface.
 
-        Parameters
-        ----------
-        prefer : {'file', 'metadata'}
-            Source to use when both exist and their points differ, see `_load_record`.
-
-        Returns
-        -------
-        list of dict
-            The brain surface points.
-
-        Raises
-        ------
-        ValueError
-            If neither source provides points, or if `prefer` is not a valid source.
-        """
-        return self._load_record(prefer)["points"]
-
-    def load_cortical_depth(self, prefer: Literal["file", "metadata"] = "file") -> float:
-        """Load the depth below the brain surface the points were picked at.
-
-        When the reference stack does not reach the brain surface, the points are picked on a
-        plane below it and the GUI logs that plane's estimated depth, in µm, as
-        'cortical_depth'. It is read from the same source as the points.
+        Whether each point's plane exists in the stack is checked when the surface is fitted,
+        see `mpci.alignment.brain_surface.get_brain_surface_normal`, as that needs the stack.
 
         Parameters
         ----------
-        prefer : {'file', 'metadata'}
-            Source to use when both exist and their points differ, as for `load`.
-
-        Returns
-        -------
-        float
-            The logged depth in µm, or 0 if none was logged, i.e. the points lie on the surface.
-
-        Raises
-        ------
-        ValueError
-            If neither source provides points, or if `prefer` is not a valid source.
-        """
-        return float(self._load_record(prefer).get("cortical_depth", 0))
-
-    def validate(self, brain_surface_points: list[dict]) -> None:
-        """Check that the brain surface points can define a plane.
-
-        Parameters
-        ----------
-        brain_surface_points : list of dict
+        brain_surface_points : BrainSurfacePoints
             What `load` returned.
 
         Raises
         ------
         ValueError
-            If fewer than three points are given, as a plane cannot be fitted through fewer,
-            or if a point is missing its stack index or its two coordinates.
+            If fewer than three points are given, as a plane cannot be fitted through fewer; if
+            a point has no stack index that is an integer of at least 0, or no pair of
+            coordinates within [0, 1]; or if the cortical depth is negative or not finite.
         """
-        if len(brain_surface_points) < 3:
+        points = brain_surface_points.points
+        if len(points) < 3:
             raise ValueError(
-                f"got {len(brain_surface_points)} brain surface points, "
-                "at least 3 are needed to fit a surface plane"
+                f"got {len(points)} brain surface points, at least 3 are needed to fit a "
+                "surface plane"
             )
-        for index, point in enumerate(brain_surface_points):
-            if "stack_idx" not in point:
-                raise ValueError(f"brain surface point {index} has no 'stack_idx'")
-            if len(point.get("coords", ())) != 2:
-                raise ValueError(f"brain surface point {index} has no pair of 'coords'")
+        for index, point in enumerate(points):
+            stack_idx = point.get("stack_idx")
+            if isinstance(stack_idx, bool) or not isinstance(stack_idx, int) or stack_idx < 0:
+                raise ValueError(
+                    f"brain surface point {index} has no valid 'stack_idx': {stack_idx!r}"
+                )
+            coords = point.get("coords")
+            if not (
+                isinstance(coords, list)
+                and len(coords) == 2
+                and all(
+                    isinstance(c, (int, float)) and not isinstance(c, bool) and 0 <= c <= 1
+                    for c in coords
+                )
+            ):
+                raise ValueError(
+                    f"brain surface point {index} has no valid pair of 'coords' within [0, 1]: "
+                    f"{coords!r}"
+                )
+        cortical_depth = brain_surface_points.cortical_depth
+        if not np.isfinite(cortical_depth) or cortical_depth < 0:
+            raise ValueError(
+                f"invalid cortical depth of the brain surface points: {cortical_depth}"
+            )
 
 
 class HistologyLoader(DataLoader):
