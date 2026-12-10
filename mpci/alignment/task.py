@@ -148,7 +148,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             If True, write the output datasets to disk. Default is False.
         register_data : bool, optional
             If True, register the FOVs on Alyx and update the subject and surgery JSON
-            fields. Default is False.
+            fields. Needs `write_outputs`, as it records what the run wrote. Default is False.
         debug : bool, optional
             If True, downsample the pixel grid for faster debugging runs. Default is True.
         backup : bool, optional
@@ -166,8 +166,16 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         Raises
         ------
         ValueError
-            If the resolved ONE instance is offline.
+            If `register_data` is set without `write_outputs`, or if the resolved ONE instance is
+            offline.
         """
+        # registering on Alyx records what the run wrote, e.g. the brain locations register_fovs
+        # reads back from disk, so a run that writes nothing must not register anything
+        if register_data and not write_outputs:
+            raise ValueError(
+                "register_data needs write_outputs: a run that writes no outputs has nothing to "
+                "register"
+            )
         super().__init__(*args, one=one or ONE(), **kwargs)
 
         if self.one.offline:

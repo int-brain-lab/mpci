@@ -344,6 +344,11 @@ class TestSetup(AlignmentTestCase):
         with self.assertRaises(ValueError):
             MesoscopeFOVAlignment(self.session_path, one=one)
 
+    def test_register_data_needs_write_outputs(self):
+        """Test that a run that would register without writing is refused when it is built."""
+        with self.assertRaisesRegex(ValueError, "write_outputs"):
+            self.make_task(register_data=True, write_outputs=False)
+
 
 class TestStaging(AlignmentTestCase):
     """Tests for making the reference session's files readable by its loader.
@@ -1195,7 +1200,7 @@ class TestCraniotomyCenter(AlignmentTestCase):
 
     def test_register_craniotomy_center(self):
         """Test that the center is added to the subject's craniotomy, keeping its other keys."""
-        task = self.make_task(register_data=True)
+        task = self.make_task(write_outputs=True, register_data=True)
         craniotomy = {"center": [2.6, -2.0], "diameter": 5.0}
         with (
             mock.patch.object(
@@ -1214,7 +1219,7 @@ class TestCraniotomyCenter(AlignmentTestCase):
 
     def test_register_craniotomy_center_multiple_craniotomies(self):
         """Test that a subject with more than one craniotomy is refused."""
-        task = self.make_task(register_data=True)
+        task = self.make_task(write_outputs=True, register_data=True)
         subject_json = {"json": {"craniotomy_00": {}, "craniotomy_01": {}}}
         with (
             mock.patch.object(task.one.alyx, "rest", return_value=subject_json),
@@ -1255,7 +1260,7 @@ class TestAlyx(AlignmentTestCase):
         Two craniotomies are offered, and the center in the metadata is given with a floating
         point wobble, so that it is the `numpy.allclose` comparison that selects the second.
         """
-        task = self.make_task(register_data=True)
+        task = self.make_task(write_outputs=True, register_data=True)
         normal_vector = np.array([0.5, 1.0, 0.0])
         meta = {"centerMM": {"ML": 2.7, "AP": -1.30000000001}}
         surgery = {
@@ -1283,7 +1288,7 @@ class TestAlyx(AlignmentTestCase):
 
     def test_register_brain_normal_no_matching_craniotomy(self):
         """Test that a metadata center matching no craniotomy is reported and changes nothing."""
-        task = self.make_task(register_data=True)
+        task = self.make_task(write_outputs=True, register_data=True)
         surgery = {"json": {"craniotomy_00": {"center": [1.0, -3.0]}}}
 
         task.one.path2ref.return_value = {"subject": "SP000"}
@@ -1302,7 +1307,7 @@ class TestAlyx(AlignmentTestCase):
 
     def test_register_brain_normal_no_surgeries(self):
         """Test that a subject without a craniotomy surgery is reported and returns nothing."""
-        task = self.make_task(register_data=True)
+        task = self.make_task(write_outputs=True, register_data=True)
 
         task.one.path2ref.return_value = {"subject": "SP000"}
         with (
@@ -1317,7 +1322,7 @@ class TestAlyx(AlignmentTestCase):
 
     def test_register_brain_normal_offline(self):
         """Test that an offline ONE is reported and Alyx is left alone."""
-        task = self.make_task(register_data=True)
+        task = self.make_task(write_outputs=True, register_data=True)
         # the constructor rejects an offline ONE, so it is only taken offline afterwards
         task.one.offline = True
 
@@ -1379,7 +1384,7 @@ class TestAlyx(AlignmentTestCase):
         dict across iterations, so with several FOVs every recorded call would show the state
         of the last one.
         """
-        task = self.make_task(register_data=True)
+        task = self.make_task(write_outputs=True, register_data=True)
         meta = task.data_loader.raw_imaging_metadata.load()
         meta["FOV"] = meta["FOV"][:1]
         meta["FOV"][0]["MLAPDV"] = {"estimate": MLAPDV_CORNERS}
