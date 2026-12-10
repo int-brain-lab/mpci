@@ -1042,6 +1042,63 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         )
         return interpolator
 
+    @staticmethod
+    def check_reference_stack(session_path: Path, loader: MesoscopeLocalDataLoader) -> None:
+        """Check that every plane of a session's reference stack has a known depth.
+
+        Its planes mix depths if the stack took several frames per slice or saved more than one
+        channel, and where its tif has another number of planes than it has depths, which
+        depths the planes are is unknown. Such a stack is of no use where the depth of its
+        planes counts: for the brain surface points picked on it, and for the lateral
+        correction.
+
+        Parameters
+        ----------
+        session_path : pathlib.Path
+            The session the stack belongs to, for the error message.
+        loader : mpci.loaders.local.MesoscopeLocalDataLoader
+            The session's data loader, which reads the stack's metadata and the shape of its
+            tif.
+
+        Raises
+        ------
+        ValueError
+            If the planes of the stack have no known depth, see
+            `mpci.alignment.brain_surface.check_stack_planes`.
+        """
+        brain_surface.check_stack_planes(
+            loader.reference_stack_metadata.load(),
+            n_planes=loader.reference_stack.shape()[0],
+            stack=f"the reference stack of {session_path}",
+        )
+
+    def _reference_stack_has_depths(
+        self, session_path: Path, loader: MesoscopeLocalDataLoader, consequence: str
+    ) -> bool:
+        """Report whether a session's reference stack passes `check_reference_stack`.
+
+        Parameters
+        ----------
+        session_path : pathlib.Path
+            The session the stack belongs to.
+        loader : mpci.loaders.local.MesoscopeLocalDataLoader
+            The session's data loader.
+        consequence : str
+            What a stack that fails means, for the warning.
+
+        Returns
+        -------
+        bool
+            True if every plane of the stack has a known depth. False, with a warning, if not,
+            or if the stack or its metadata can't be read.
+        """
+        try:
+            self.check_reference_stack(session_path, loader)
+        except MISSING_DATA_ERRORS as e:
+            _logger.warning("%s: %s", consequence, e)
+            return False
+        return True
+
     def get_plane_depths_below_surface(self) -> tuple[np.ndarray, np.ndarray] | None:
         """Return the depth below the brain surface of every plane of both reference stacks.
 
@@ -1053,16 +1110,14 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         -------
         tuple of numpy.ndarray, or None
             The depths of this session's planes and of the reference session's, in µm, positive
-            below the surface. None, with a warning, where the depths of either stack are
-            unknown: without brain surface points, with a depth given to the task in place of
-            this session's points, or with a plane count that does not match the stack's z
-            positions.
+            below the surface. None, with a warning, where either stack's surface is unknown:
+            without brain surface points, or with a depth given to the task in place of this
+            session's points.
 
         Raises
         ------
         ValueError
-            If the planes of either stack mix depths, see
-            `mpci.alignment.brain_surface.check_stack_planes`.
+            If the planes of either stack have no known depth, see `check_reference_stack`.
         """
         if self.depth_below_surface_um is not None:
             _logger.warning(
@@ -1089,18 +1144,9 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             brain_surface_points = surface_points.load()
             surface_points.validate(brain_surface_points)
 
+            self.check_reference_stack(session_path, loader)
             stack_meta = loader.reference_stack_metadata.load()
             zs = brain_surface.stack_plane_zs(stack_meta)
-            n_planes = loader.reference_stack.shape()[0]
-            if len(zs) != n_planes:
-                _logger.warning(
-                    "the reference stack of %s has %d planes but %d z positions, so the depth "
-                    "of its planes is unknown: the reference stacks' planes are paired by index",
-                    session_path,
-                    n_planes,
-                    len(zs),
-                )
-                return None
             depths.append(zs - brain_surface.get_surface_z(brain_surface_points, stack_meta))
         return depths[0], depths[1]
 
@@ -1412,12 +1458,15 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         }
 
         # the tilt is corrected against the brain surface, so its points are all it takes,
-        # unless a depth given to the task replaces them. Whether they are valid is not asked
-        # here: points that are there but invalid make align_FOVs raise, rather than turn into
-        # a session without points
+        # unless a depth given to the task replaces them, or they were picked on planes of no
+        # known depth. Whether they are valid is not asked here: points that are there but
+        # invalid make align_FOVs raise, rather than turn into a session without points
         corrections["tilt_correct"] = (
             self.depth_below_surface_um is None
             and self.data_loader.brain_surface_points.available()
+            and self._reference_stack_has_depths(
+                self.session_path, self.data_loader, "its brain surface points are not used"
+            )
         )
         _logger.debug("tilt correction usable: %s", corrections["tilt_correct"])
 
@@ -1437,8 +1486,9 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             except MISSING_DATA_ERRORS as e:
                 _logger.warning("%s: %s: %s", ensure_local.__name__, type(e).__name__, e)
 
-        # both stacks are registered onto one another, so they have to be usable and their
-        # planes of one shape; their plane counts may differ, as the planes are paired by depth.
+        # both stacks are registered onto one another, so they have to be usable, their planes
+        # of one shape and of known depth; their plane counts may differ, as the planes are
+        # paired by depth.
         # The shapes are read off the tif headers rather than by loading the pixels
         session_stack = self.data_loader.reference_stack
         reference_stack = self.reference_data_loader.reference_stack
@@ -1453,6 +1503,16 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                     "differ in shape from the reference session's %s",
                     *shapes,
                 )
+        # planes of no known depth can be paired neither by depth nor by index; the reference
+        # session is not registered onto itself, see align_FOVs
+        if stacks_register and not self.is_reference_session:
+            stacks_register = all(
+                self._reference_stack_has_depths(session_path, loader, "no lateral correction")
+                for session_path, loader in (
+                    (self.session_path, self.data_loader),
+                    (self.ref_session_path, self.reference_data_loader),
+                )
+            )
 
         # the histology is a map of the reference session's reference image, so this session's
         # pixels have to be carried over onto it first, and the lateral correction is only of
@@ -1538,8 +1598,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             `lateral_correct` is set without `use_histology`; if `tilt_correct` is set while the
             task was given `depth_below_surface_um`; if the task was given no depth and the
             session has no brain surface points; if its points are invalid; or if the planes of
-            a reference stack that is used mix depths (see
-            `mpci.alignment.brain_surface.check_stack_planes`).
+            a reference stack that is used have no known depth (see `check_reference_stack`).
         """
         if histology_3d and not use_histology:
             raise ValueError("histology_3d needs use_histology")
@@ -1625,6 +1684,14 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             # points that are there but invalid raise here
             brain_surface_points = surface_points.load()
             surface_points.validate(brain_surface_points)
+            # points picked on planes of no known depth give no surface
+            try:
+                self.check_reference_stack(self.session_path, self.data_loader)
+            except ValueError as e:
+                raise ValueError(
+                    f"{e}; until then, its brain surface points can't be used: give the task "
+                    "depth_below_surface_um"
+                ) from e
             # this normal is expressed in the coordinate system of the reference stack
             p_surface, n_surface, dv_avg = brain_surface.get_brain_surface_normal(
                 brain_surface_points,
@@ -1665,16 +1732,10 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                 ref_transform = EuclideanTransform()
             else:
                 _logger.info("Applying lateral correction by registering reference stacks")
-                # a stack whose planes mix depths can't be registered, neither by depth nor by
-                # index; checked here, as without points or with a given depth no z is read
-                for session_path, loader in (
-                    (self.session_path, self.data_loader),
-                    (self.ref_session_path, self.reference_data_loader),
-                ):
-                    brain_surface.check_stack_planes(
-                        loader.reference_stack_metadata.load(),
-                        stack=f"the reference stack of {session_path}",
-                    )
+                # a stack whose planes have no known depth can't be registered, neither by depth
+                # nor by index; checked here, as without points or with a given depth no z is read
+                self.check_reference_stack(self.session_path, self.data_loader)
+                self.check_reference_stack(self.ref_session_path, self.reference_data_loader)
                 # get the transform for session to session correction
                 ref_transform = self.register_reference_stacks(
                     self.data_loader.reference_stack.path(),

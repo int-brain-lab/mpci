@@ -101,10 +101,20 @@ class TestCorticalDepth(unittest.TestCase):
     def test_check_stack_planes_names_the_stack(self):
         """Both reasons are given, with the stack they are about."""
         meta = stack_meta([-300.0, -300.0], channels=[1, 2])
-        with self.assertRaisesRegex(ValueError, "the planes of SP000's stack mix depths") as error:
+        with self.assertRaisesRegex(ValueError, "the planes of SP000's stack have no known depth"):
             check_stack_planes(meta, stack="SP000's stack")
+        with self.assertRaises(ValueError) as error:
+            check_stack_planes(meta, n_planes=3)
         self.assertIn("several frames per slice", str(error.exception))
         self.assertIn("2 channels", str(error.exception))
+        self.assertIn("its tif has 3 planes for 1 depths", str(error.exception))
+
+    def test_check_stack_planes_against_the_tif(self):
+        """A tif of fewer planes than depths lacks some, but which is unknown."""
+        meta = stack_meta([-300.0, -275.0, -250.0])
+        check_stack_planes(meta, n_planes=3)
+        with self.assertRaisesRegex(ValueError, "its tif has 2 planes for 3 depths"):
+            check_stack_planes(meta, n_planes=2)
 
     def test_check_stack_planes_of_a_single_plane(self):
         """A stack of one plane and one channel is fine, its z stored as a scalar or not."""

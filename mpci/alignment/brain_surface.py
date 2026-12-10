@@ -12,27 +12,33 @@ if TYPE_CHECKING:
     from mpci.loaders.local import BrainSurfacePoints
 
 
-def check_stack_planes(ref_img_meta: dict, stack: str = "the reference stack") -> None:
-    """Check that every plane of a reference stack holds one depth.
+def check_stack_planes(
+    ref_img_meta: dict, n_planes: int | None = None, stack: str = "the reference stack"
+) -> None:
+    """Check that every plane of a reference stack holds one known depth.
 
     The rig's stitcher (`meanImgFromSItiff_stack.m`) averages every n-th raw frame into a
     plane, n being the number of distinct z positions. That gives one depth per plane only if
     a volume holds one frame per depth, of one channel. With several frames per slice, the
     metadata's `zs` repeat each depth, and with more than one channel saved, the channels are
     interleaved frame by frame: either way, every n-th frame falls on other depths, and the
-    planes mix depths or come out of order, so that no z describes them.
+    planes mix depths or come out of order. And where the tif holds fewer planes than there
+    are depths, which depths are missing is unknown. In each case no z describes the planes.
 
     Parameters
     ----------
     ref_img_meta : dict
         Reference image metadata.
+    n_planes : int, optional
+        The number of planes of the stack's tif, if it is to be checked against the depths.
     stack : str
         Which stack this is, for the error message.
 
     Raises
     ------
     ValueError
-        If the stack was taken with several frames per slice, or saved more than one channel.
+        If the stack was taken with several frames per slice, saved more than one channel, or
+        has another number of planes than depths.
     """
     zs = np.atleast_1d(ref_img_meta["scanImageParams"]["hStackManager"]["zs"])
     channels = np.atleast_1d(ref_img_meta["channelSaved"])
@@ -41,15 +47,22 @@ def check_stack_planes(ref_img_meta: dict, stack: str = "the reference stack") -
     if n_depths < len(zs):
         reasons.append(
             f"its {len(zs)} z positions hold {n_depths} depths, so it took several frames per "
-            "slice"
+            "slice, which the stitcher mixes into every plane"
         )
     if channels.size > 1:
-        reasons.append(f"it saved {channels.size} channels, {channels.tolist()}")
+        reasons.append(
+            f"it saved {channels.size} channels, {channels.tolist()}, which the stitcher "
+            "interleaves, mixing depths in every plane"
+        )
+    if n_planes is not None and n_planes != n_depths:
+        reasons.append(
+            f"its tif has {n_planes} planes for {n_depths} depths, and which depths are missing "
+            "is unknown"
+        )
     if reasons:
         raise ValueError(
-            f"the planes of {stack} mix depths: {'; '.join(reasons)}. The stitcher averages "
-            "every n-th frame into a plane, n being the number of depths, which takes one frame "
-            "per depth of one channel: the stack has to be stitched again from its raw frames"
+            f"the planes of {stack} have no known depth: {'; '.join(reasons)}. The stack has to "
+            "be stitched again from its raw frames"
         )
 
 
@@ -98,7 +111,8 @@ def _points_zs(brain_surface_points: BrainSurfacePoints, ref_img_meta: dict) -> 
     ------
     ValueError
         If a point was picked on a plane the stack does not have, or if the stack's planes mix
-        depths, see `check_stack_planes`.
+        depths, see `check_stack_planes`. Its plane count is not checked here: the tif is not
+        read.
     """
     zs = stack_plane_zs(ref_img_meta)
     stack_idx = brain_surface_points.stack_idx
@@ -132,7 +146,8 @@ def get_surface_z(brain_surface_points: BrainSurfacePoints, ref_img_meta: dict) 
     ------
     ValueError
         If a point was picked on a plane the stack does not have, or if the stack's planes mix
-        depths, see `check_stack_planes`.
+        depths, see `check_stack_planes`. Its plane count is not checked here: the tif is not
+        read.
     """
     points_zs = _points_zs(brain_surface_points, ref_img_meta)
     return float(np.mean(points_zs) - brain_surface_points.cortical_depth)
@@ -174,7 +189,8 @@ def get_brain_surface_normal(
     ------
     ValueError
         If a point was picked on a plane the stack does not have, or if the stack's planes mix
-        depths, see `check_stack_planes`.
+        depths, see `check_stack_planes`. Its plane count is not checked here: the tif is not
+        read.
     """
     # the position of the voice coil (for z offset calculation)
     # is the same for all stack planes, check here:

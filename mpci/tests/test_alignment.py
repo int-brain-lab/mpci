@@ -58,8 +58,9 @@ RAW_IMAGING_META_FILE = FIXTURE_PATH / "_ibl_rawImagingData.meta.json"
 REFERENCE_META_FILE = FIXTURE_PATH / "referenceImage.meta.json"
 
 # the reference stack tif is not part of the fixtures, but generated to the size the reference
-# metadata declares. The real stack holds one plane per entry of hStackManager.zs, but the
-# plane count is never exercised, so a shallower stack is written to keep the fixture small.
+# metadata declares. The real stack holds one plane per entry of hStackManager.zs; to keep the
+# fixture small, a shallower stack is written, and the metadata cut to its first z positions,
+# as a tif of fewer planes than depths has planes of no known depth.
 N_STACK_PLANES = 4
 
 # what a mocked register_stacks reports besides the transform: enough RANSAC inliers
@@ -115,7 +116,10 @@ def write_session_fixture(session_path: Path, with_points_file: bool = True) -> 
     reference_path.mkdir(parents=True, exist_ok=True)
 
     shutil.copy(RAW_IMAGING_META_FILE, imaging_path / "_ibl_rawImagingData.meta.json")
-    shutil.copy(REFERENCE_META_FILE, reference_path / "referenceImage.meta.json")
+    reference_meta = reference_stack_metadata()
+    stack_manager = reference_meta["scanImageParams"]["hStackManager"]
+    stack_manager["zs"] = stack_manager["zs"][:N_STACK_PLANES]
+    (reference_path / "referenceImage.meta.json").write_text(json.dumps(reference_meta))
     if with_points_file:
         points = reference_stack_metadata()["points"]
         (reference_path / "referenceImage.points.json").write_text(json.dumps({"points": points}))
@@ -223,15 +227,14 @@ def write_reference_stack(session_path: Path, shape: tuple[int, int, int]) -> No
 def set_stack_zs(session_path: Path, zs: list[float]) -> None:
     """Rewrite the z positions of a fixture session's reference stack planes.
 
-    The metadata fixture has the 25 z positions of the real stack, but the fixture stack only
-    `N_STACK_PLANES` planes, so the planes have no depth until their z positions are set.
+    The fixture session's planes have the first `N_STACK_PLANES` z positions of the real stack.
 
     Parameters
     ----------
     session_path : pathlib.Path
         Session written by `write_session_fixture`, whose reference stack metadata is rewritten.
     zs : list of float
-        One z position per plane, in µm.
+        The z positions, in µm: one per plane, unless the test is about another number.
     """
     path = reference_meta_path(session_path)
     meta = json.loads(path.read_text())
@@ -680,6 +683,7 @@ class TestStaging(AlignmentTestCase):
         """Test that stacks of different plane counts are registered, pairing planes by depth."""
         self.write_histology_file()
         write_reference_stack(self.ref_session_path, (N_STACK_PLANES + 2, *REF_STACK_SHAPE[1:]))
+        set_stack_zs(self.ref_session_path, [25.0 * i for i in range(N_STACK_PLANES + 2)])
         corrections = self.make_task().infer_possible_corrections()
         self.assertTrue(corrections["lateral_correct"])
         self.assertTrue(corrections["use_histology"])
@@ -695,6 +699,47 @@ class TestStaging(AlignmentTestCase):
         self.assertFalse(corrections["use_histology"])
         self.assertIn("differ in shape", logs.output[0])
         self.assertIn("histology is not used without the lateral correction", logs.output[1])
+
+    def test_infer_possible_corrections_with_missing_planes(self):
+        """Test that a stack of fewer planes than depths rules out the lateral correction."""
+        self.write_histology_file()
+        write_reference_stack(self.ref_session_path, (N_STACK_PLANES - 1, *REF_STACK_SHAPE[1:]))
+        with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
+            corrections = self.make_task().infer_possible_corrections()
+        self.assertFalse(corrections["lateral_correct"])
+        self.assertFalse(corrections["use_histology"])
+        self.assertTrue(corrections["tilt_correct"])
+        self.assertIn(
+            f"no lateral correction: the planes of the reference stack of {self.ref_session_path} "
+            "have no known depth",
+            logs.output[0],
+        )
+        self.assertIn("its tif has 3 planes for 4 depths", logs.output[0])
+
+    def test_infer_possible_corrections_ignores_points_on_planes_of_no_known_depth(self):
+        """Test that the points on a stack of fewer planes than depths give no tilt correction."""
+        self.write_histology_file()
+        write_reference_stack(self.session_path, (N_STACK_PLANES - 1, *REF_STACK_SHAPE[1:]))
+        with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
+            corrections = self.make_task().infer_possible_corrections()
+        self.assertFalse(corrections["tilt_correct"])
+        self.assertFalse(corrections["lateral_correct"])
+        self.assertIn("its brain surface points are not used", logs.output[0])
+
+    def test_infer_possible_corrections_of_the_reference_session_with_missing_planes(self):
+        """Test that the reference session, not registered onto itself, keeps its histology."""
+        write_reference_stack(self.session_path, (N_STACK_PLANES - 1, *REF_STACK_SHAPE[1:]))
+        histology_file = reference_meta_path(self.session_path).with_name(
+            "referenceImage.mlapdv.npy"
+        )
+        np.save(histology_file, np.zeros((*REF_STACK_SHAPE[1:], 3), dtype="uint16"))
+        with self.assertLogs("mpci.alignment.task", "WARNING"):
+            corrections = self.make_task(
+                reference_session_path=self.session_path
+            ).infer_possible_corrections()
+        self.assertTrue(corrections["lateral_correct"])
+        self.assertTrue(corrections["use_histology"])
+        self.assertFalse(corrections["tilt_correct"])
 
     def test_missing_reference_stack_rules_out_the_lateral_correction(self):
         """Test that a reference session without its stack still runs, without the correction."""
@@ -1019,11 +1064,14 @@ class TestProcessing(AlignmentTestCase):
         self.assertIn("paired by index", logs.output[0])
 
     def test_get_plane_depths_below_surface_with_missing_planes(self):
-        """Test that the planes are paired by index when a stack has fewer planes than zs."""
-        # the fixture stacks have 4 planes, their metadata the 25 z positions of the real stack
-        with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
-            self.assertIsNone(self.make_task().get_plane_depths_below_surface())
-        self.assertIn("has 4 planes but 25 z positions", logs.output[0])
+        """Test that a stack of fewer planes than depths has planes of no known depth."""
+        set_stack_zs(self.ref_session_path, [-50.0, -25.0, 0.0, 25.0, 50.0])
+        with self.assertRaisesRegex(
+            ValueError,
+            re.escape(f"the reference stack of {self.ref_session_path} have no known depth")
+            + ".*its tif has 4 planes for 5 depths",
+        ):
+            self.make_task().get_plane_depths_below_surface()
 
     def align_without_corrections(self, task: MesoscopeFOVAlignment, **corrections):
         """Run `align_FOVs` with every correction off, against a stand-in atlas.
@@ -1166,8 +1214,15 @@ class TestProcessing(AlignmentTestCase):
     def test_align_FOVs_refuses_surface_points_on_a_stack_whose_planes_mix_depths(self):
         """Test that the points of a stack whose planes mix depths are given no depth."""
         set_saved_channels(self.session_path, [1, 2])
-        with self.assertRaisesRegex(ValueError, "mix depths: it saved 2 channels"):
+        with self.assertRaisesRegex(ValueError, "have no known depth: it saved 2 channels"):
             self.align_without_corrections(self.make_task())
+
+    def test_align_FOVs_refuses_surface_points_on_a_stack_with_missing_planes(self):
+        """Test that the points of a stack of fewer planes than depths are given no depth."""
+        write_reference_stack(self.session_path, (N_STACK_PLANES - 1, *REF_STACK_SHAPE[1:]))
+        with self.assertRaisesRegex(ValueError, "3 planes for 4 depths") as error:
+            self.align_without_corrections(self.make_task())
+        self.assertIn("give the task depth_below_surface_um", str(error.exception))
 
     def test_align_FOVs_refuses_to_register_a_stack_of_several_frames_per_slice(self):
         """Test that this session's stack isn't registered if its planes mix depths.
@@ -1182,7 +1237,9 @@ class TestProcessing(AlignmentTestCase):
             self.assertLogs("mpci.alignment.task", "WARNING"),
             self.assertRaisesRegex(
                 ValueError,
-                re.escape(f"the planes of the reference stack of {self.session_path} mix depths")
+                re.escape(
+                    f"the planes of the reference stack of {self.session_path} have no known depth"
+                )
                 + ".*4 z positions hold 2 depths",
             ),
         ):
@@ -1199,9 +1256,22 @@ class TestProcessing(AlignmentTestCase):
             self.assertRaisesRegex(
                 ValueError,
                 re.escape(
-                    f"the planes of the reference stack of {self.ref_session_path} mix depths"
+                    f"the planes of the reference stack of {self.ref_session_path} have no known "
+                    "depth"
                 ),
             ),
+        ):
+            self.align_without_corrections(task, use_histology=True, lateral_correct=True)
+        register_mock.assert_not_called()
+
+    def test_align_FOVs_refuses_to_register_onto_a_reference_stack_with_missing_planes(self):
+        """Test that no session is registered onto a stack of fewer planes than depths."""
+        write_reference_stack(self.ref_session_path, (N_STACK_PLANES - 1, *REF_STACK_SHAPE[1:]))
+        task = self.make_task(depth_below_surface_um=150.0)
+        with (
+            mock.patch.object(task, "register_reference_stacks") as register_mock,
+            self.assertLogs("mpci.alignment.task", "WARNING"),
+            self.assertRaisesRegex(ValueError, "its tif has 3 planes for 4 depths"),
         ):
             self.align_without_corrections(task, use_histology=True, lateral_correct=True)
         register_mock.assert_not_called()
@@ -1491,6 +1561,7 @@ class TestCraniotomyCenter(AlignmentTestCase):
         """Test that the center is written to the metadata in mm, keeping everything else."""
         task = self.make_task(write_outputs=True)
         ref_image_meta = task.data_loader.reference_stack_metadata.load()
+        before = json.loads(reference_meta_path(self.session_path).read_text())
 
         path = task.write_craniotomy_center(ref_image_meta, np.array([2400.0, -1700.0]))
 
@@ -1498,7 +1569,7 @@ class TestCraniotomyCenter(AlignmentTestCase):
         self.assertEqual(reference_meta_path(self.session_path), path)
         self.assertEqual(2.4, written["centerMM"]["ML_resolved"])
         self.assertEqual(-1.7, written["centerMM"]["AP_resolved"])
-        expected = reference_stack_metadata()
+        expected = before
         expected["centerMM"] |= {"ML_resolved": 2.4, "AP_resolved": -1.7}
         self.assertEqual(expected, written)
 
