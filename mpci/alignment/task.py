@@ -685,14 +685,20 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         histology volume is available, ESTIMATE otherwise. It determines the suffix of the
         output datasets, and only a HISTOLOGY run updates the craniotomy center.
 
+        The FOV locations, and on a HISTOLOGY run the craniotomy center, are added to the raw
+        imaging metadata of every imaging bout: the bouts share their FOVs, which the loader
+        checks.
+
         Writing to disk requires `write_outputs` and registering to Alyx requires
-        `register_data`; the returned paths are the same either way. With `backup` set, any
-        dataset that is about to be overwritten is copied aside first, see `backup_file`.
+        `register_data`; the returned paths are the same either way, so that a run without
+        `write_outputs` lists what it would write. With `backup` set, any dataset that is about
+        to be overwritten is copied aside first, see `backup_file`.
 
         Returns
         -------
         list of pathlib.Path
-            The raw imaging metadata files and the per-FOV mean-image datasets, to register.
+            The raw imaging metadata file of every imaging bout, on a HISTOLOGY run the
+            reference stack metadata, and the per-FOV mean-image datasets, to register.
         """
         _logger.info("Starting FOV alignment run for %s", self.session_path)
 
@@ -705,10 +711,13 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         )
         _logger.info("Provenance set to %s", self.provenance.name)
 
-        # Load main meta, already patched to the current version by the loader
+        # the raw imaging metadata of every imaging bout, already patched to the current version
+        # by the loader, in the order of its paths
         meta_files = self.data_loader.raw_imaging_metadata.paths()
-        meta = self.data_loader.raw_imaging_metadata.load()
+        meta_per_bout = self.data_loader.raw_imaging_metadata.load_per_bout()
         _logger.debug("loaded raw imaging metadata from %d file(s)", len(meta_files))
+        # the files written, or with write_outputs off the files that would be
+        output_files = list(meta_files)
 
         # this encapsulates the entire alignment pipeline
         _logger.info("Running FOV alignment with corrections: %s", corrections)
@@ -733,12 +742,13 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                     ref_image_meta, center_mlap, self.projection.plane.normal
                 )
 
-            # carried over into this session's metadata, which is written once further below,
+            # carried over into the metadata of every bout, which is written once further below,
             # after the FOV locations have been added too
-            meta["centerMM"] = ref_image_meta["centerMM"]
+            for meta in meta_per_bout:
+                meta["centerMM"] = ref_image_meta["centerMM"]
 
-            # Add reference meta data to meta_files list for registration on alyx
-            meta_files.append(self.data_loader.reference_stack_metadata.path())
+            # the reference stack metadata, which records the center, is registered too
+            output_files.append(self.data_loader.reference_stack_metadata.path())
 
         # the metadata of the first imaging bout stands in for all of them, which only holds
         # if the scanimage content needed here is consistent across the files
@@ -770,21 +780,22 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                 mean_image_mlapdv / 1e6, mode="clip"
             )
 
-        # the FOV locations are added to the metadata in place, and written back below; this is
-        # also what `register_fovs` reads the FOV corners off
-        self.update_metadata_locations(meta, mean_images_mlapdv, mean_images_ids)
+        # the FOV locations are added to the metadata of every bout in place, and written back
+        # below; the first bout's is also what `register_fovs` reads the FOV corners off
+        for meta in meta_per_bout:
+            self.update_metadata_locations(meta, mean_images_mlapdv, mean_images_ids)
 
         # write the metadata back, now carrying both the FOV locations and, on a HISTOLOGY run,
-        # the resolved craniotomy center - only the first file is written, as only the first is
-        # read back
-        if self.write_outputs:
-            if meta_files[0].exists() and self.backup:
-                self.backup_file(meta_files[0])
-            _logger.info("writing updated metadata to %s", meta_files[0])
-            with open(meta_files[0], "w") as fp:
-                json.dump(meta, fp)
-        else:
-            _logger.info("would have written updated metadata to %s", meta_files[0])
+        # the resolved craniotomy center
+        for meta_file, meta in zip(meta_files, meta_per_bout):
+            if self.write_outputs:
+                if meta_file.exists() and self.backup:
+                    self.backup_file(meta_file)
+                _logger.info("writing updated metadata to %s", meta_file)
+                with open(meta_file, "w") as fp:
+                    json.dump(meta, fp)
+            else:
+                _logger.info("would have written updated metadata to %s", meta_file)
 
         # Save the mean image datasets
         provenance_suffix = (
@@ -835,12 +846,12 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         # Register FOVs in Alyx
         if self.register_data:
             _logger.info("Registering %d FOV(s) to Alyx", len(fov_map))
-            self.register_fovs(meta, self.provenance)
+            self.register_fovs(meta_per_bout[0], self.provenance)
         else:
             _logger.debug("register_data is False, skipping FOV registration")
 
         _logger.info("Finished FOV alignment run for %s", self.session_path)
-        return sorted([*meta_files, *mean_image_files])
+        return sorted([*output_files, *mean_image_files])
 
     #
     # ########  ########   #######   ######  ########  ######   ######  #### ##    ##  ######

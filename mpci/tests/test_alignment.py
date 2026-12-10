@@ -1440,7 +1440,7 @@ class TestProcessing(AlignmentTestCase):
         Returns
         -------
         MesoscopeFOVAlignment
-            The task after its run.
+            The task after its run. The paths its run returned are kept in `self.outputs`.
         """
         task = self.make_task(**{"write_outputs": True, "register_data": False} | kwargs)
         self.atlas.get_labels.return_value = np.ones((N_PX_PER_FOV, N_PX_PER_FOV), dtype=int)
@@ -1456,7 +1456,7 @@ class TestProcessing(AlignmentTestCase):
             ),
             mock.patch.object(task, "align_FOVs", return_value=fake_projection()),
         ):
-            task._run()
+            self.outputs = task._run()
         return task
 
     def test_run_writes_the_updated_metadata(self):
@@ -1490,6 +1490,29 @@ class TestProcessing(AlignmentTestCase):
             )
             # the labels are all ones, so every corner reads back the same brain location
             self.assertEqual({1}, set(fov["brainLocationIds"]["estimate"].values()))
+
+    def test_run_writes_the_metadata_of_every_imaging_bout(self):
+        """Test that every imaging bout's metadata gets the FOV locations and the center."""
+        bouts = [self.session_path / f"raw_imaging_data_0{i}" for i in range(2)]
+        bouts[1].mkdir()
+        shutil.copy(RAW_IMAGING_META_FILE, bouts[1] / "_ibl_rawImagingData.meta.json")
+
+        self.run_for_metadata(use_histology=True)
+
+        meta_files = [bout / "_ibl_rawImagingData.meta.json" for bout in bouts]
+        written = [json.loads(path.read_text()) for path in meta_files]
+        reference_meta = json.loads(reference_meta_path(self.session_path).read_text())
+        for meta in written:
+            self.assertEqual(reference_meta["centerMM"], meta["centerMM"])
+            for fov in meta["FOV"]:
+                self.assertEqual(["histology"], list(fov["MLAPDV"]))
+        # the bouts share their FOVs, and so their locations
+        self.assertEqual(
+            [fov["MLAPDV"] for fov in written[0]["FOV"]],
+            [fov["MLAPDV"] for fov in written[1]["FOV"]],
+        )
+        for path in [*meta_files, reference_meta_path(self.session_path)]:
+            self.assertIn(path, self.outputs)
 
     def test_run_writes_the_metadata_of_either_provenance(self):
         """Test that a HISTOLOGY run writes its locations, and the craniotomy center with them.
