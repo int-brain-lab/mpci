@@ -585,45 +585,81 @@ class TestStaging(AlignmentTestCase):
     # the unused routes of the histology: a data handler, then a hand-mounted Globus endpoint
     #
 
-    def test_unused_route_histology_provided_by_the_data_handler(self):
-        """Test that a file the data handler puts in place needs no further retrieval."""
-        task = self.make_task(force=True)
+    def mock_globus(self, handler_class: mock.MagicMock, local_root: Path) -> mock.MagicMock:
+        """Set up the Globus client of a mocked `ServerGlobusDataHandler`.
 
+        Parameters
+        ----------
+        handler_class : unittest.mock.MagicMock
+            The mocked handler class.
+        local_root : pathlib.Path
+            The root of the local endpoint.
+
+        Returns
+        -------
+        unittest.mock.MagicMock
+            The client, with a flatiron and a local endpoint, whose transfer writes the
+            histology where the loader reads it.
+        """
+        globus = handler_class.return_value.globus
+        globus.endpoints = {
+            "local": {"id": "local-uuid", "root_path": str(local_root)},
+            "flatiron_cortexlab": {"id": "endpoint-uuid"},
+        }
+        globus.mv.side_effect = self.write_histology_file
+        return globus
+
+    def test_unused_route_histology_transferred_over_globus(self):
+        """Test that the histology is transferred into the reference session's collection."""
+        task = self.make_downloading_task()
         with mock.patch("mpci.alignment.task.ServerGlobusDataHandler") as handler_class:
-            # setting the handler up is what brings the file in
-            handler_class.return_value.setUp.side_effect = self.write_histology_file
-            local_file = task._fetch_histology_via_globus()
+            globus = self.mock_globus(handler_class, self.root / "cortexlab" / "Subjects")
+            self.assertEqual(self.histology_file, task._fetch_histology_via_globus())
+            # a copy that is there is used as it is
+            self.assertEqual(self.histology_file, task._fetch_histology_via_globus())
 
-        self.assertEqual(self.histology_file, local_file)
-        session_path, signature = handler_class.call_args[0]
-        self.assertEqual(self.ref_session_path, session_path)
-        self.assertEqual(
-            ["referenceImage.mlapdv.npy"],
-            [dataset.identifiers[-1] for dataset in signature["input_files"]],
-        )
-        handler_class.return_value.globus.mv.assert_not_called()
-        task.one.alyx.download_file.assert_not_called()
-
-    def test_unused_route_histology_falls_back_to_globus(self):
-        """Test that a missing file is fetched by mounting the histology folder over Globus."""
-        task = self.make_task(force=True)
-        task.one.get_details.return_value = {"lab": "cortexlab"}
-
-        with mock.patch("mpci.alignment.task.ServerGlobusDataHandler") as handler_class:
-            globus = handler_class.return_value.globus
-            globus.endpoints = {"flatiron_cortexlab": {"id": "endpoint-uuid"}}
-            # the transfer is what puts the file in place
-            globus.mv.side_effect = self.write_histology_file
-            with self.assertLogs("mpci.alignment.task", "WARNING"):
-                local_file = task._fetch_histology_via_globus()
-
-        self.assertEqual(self.histology_file, local_file)
         globus.add_endpoint.assert_called_once_with(
             "endpoint-uuid", label="flatiron_histology", root_path="/histology/"
         )
-        source, destination, remote, _ = globus.mv.call_args[0]
-        self.assertEqual(("flatiron_histology", "local"), (source, destination))
-        self.assertEqual(["cortexlab/SP000/2023-01-01/001/referenceImage.mlapdv.npy"], remote)
+        globus.mv.assert_called_once_with(
+            "flatiron_histology",
+            "local",
+            ["cortexlab/SP000/2023-01-01/001/referenceImage.mlapdv.npy"],
+            # relative to the local endpoint's root, the Subjects folder: the subject included
+            ["SP000/2023-01-01/001/raw_imaging_data_00/reference/referenceImage.mlapdv.npy"],
+        )
+        task.one.alyx.download_file.assert_not_called()
+
+    def test_unused_route_histology_downloaded_when_the_transfer_fails(self):
+        """Test that the histology is downloaded over HTTP if the transfer brings nothing."""
+        task = self.make_downloading_task()
+        with mock.patch("mpci.alignment.task.ServerGlobusDataHandler") as handler_class:
+            globus = self.mock_globus(handler_class, self.root / "cortexlab" / "Subjects")
+            globus.mv.side_effect = None
+            with self.assertLogs("mpci.alignment.task", "ERROR") as logs:
+                self.assertEqual(self.histology_file, task._fetch_histology_via_globus())
+
+        self.assertIn("left no", logs.output[0])
+        url = task.one.alyx.download_file.call_args[0][0]
+        self.assertEqual(
+            "https://data.server/histology/cortexlab/SP000/2023-01-01/001/"
+            "referenceImage.mlapdv.npy",
+            url,
+        )
+        self.assert_no_download_left_over()
+
+    def test_unused_route_histology_of_a_session_off_the_local_endpoint(self):
+        """Test that a reference session outside the local endpoint's root is not transferred."""
+        task = self.make_downloading_task()
+        with mock.patch("mpci.alignment.task.ServerGlobusDataHandler") as handler_class:
+            globus = self.mock_globus(handler_class, Path("/mnt/s0/Data/Subjects"))
+            with self.assertLogs("mpci.alignment.task", "ERROR") as logs:
+                self.assertEqual(self.histology_file, task._fetch_histology_via_globus())
+
+        # the wording of the error depends on the Python version
+        self.assertIn("failed, ValueError", logs.output[0])
+        globus.mv.assert_not_called()
+        task.one.alyx.download_file.assert_called_once()
 
     #
     # the reference session's reference stack

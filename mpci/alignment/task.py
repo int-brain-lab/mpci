@@ -512,15 +512,18 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         )
 
     def _fetch_histology_via_globus(self, clobber: bool = False) -> Path:
-        """Fetch the reference session's histology by the earlier routes. Not called.
+        """Fetch the reference session's histology over Globus, else over HTTP. Not called.
 
-        Kept for reference, as it was before the histology was fetched over HTTP only:
-        - a data handler, asked for the histology as an input dataset, which cannot deliver it,
-          as the histology is not registered on Alyx;
-        - a Globus transfer from a hand-mounted histology endpoint, whose destination leaves out
-          the subject folder (`local_file.parts[-5:]` should be `parts[-6:]`), see
-          `scripts/todo_alignment.md`;
-        - and HTTP, as the last resort.
+        Kept as an alternative to `ensure_local_reference_session_histology`, which fetches
+        over HTTP only. The histology folder of the flatiron endpoint is mounted as an endpoint
+        of its own, and the file transferred from the reference session's folder in it into
+        the reference session's reference collection on the local server's endpoint. That
+        endpoint's root is the server's Subjects folder, `/mnt/s0/Data/Subjects`, as
+        `ServerGlobusDataHandler` sets it: a reference session elsewhere can't be reached, and
+        is fetched over HTTP. So is any session whose transfer fails.
+
+        An earlier route through a data handler was dropped: it asked for the histology as an
+        input dataset, which it is not, as the histology is not registered on Alyx.
 
         Parameters
         ----------
@@ -530,77 +533,52 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         Returns
         -------
         pathlib.Path
-            Path the loader reads the histology from.
+            Path the loader reads the histology from, i.e.
+            `reference_data_loader.histology.path`.
+
+        Raises
+        ------
+        ValueError
+            If the task was constructed without a reference session path.
+        FileNotFoundError
+            If the transfer failed, and the data server has no histology for the reference
+            session either.
         """
         self._assert_reference_session("the reference session's histology")
-        if not clobber and self.reference_data_loader.histology.available():
-            return self.reference_data_loader.histology.path
+        histology = self.reference_data_loader.histology
+        if not clobber and histology.available():
+            self._log_staged(histology.path)
+            return histology.path
 
-        signature = {
-            "input_files": [
-                ExpectedDataset.input(
-                    HISTOLOGY_FILENAME, self.reference_data_loader.reference_collection, True
-                )
-            ],
-            "output_files": [],
-        }
-        if self.location == "server" and self.force:
-            handler = ServerGlobusDataHandler(self.ref_session_path, signature, one=self.one)
-        else:
-            handler = self.data_handler.__class__(self.ref_session_path, signature, one=self.one)
-        handler.setUp()
-
-        _logger.info(
-            "Looking for reference MLAPDV in %s",
-            self.reference_data_loader.reference_path,
-        )
-        # NB: The local reference folder is expected to exist after handler.setUp()
-        local_file = self.reference_data_loader.histology.path
-
-        if not local_file.exists():
-            _logger.warning("getting histology via data handler failed!")
-
-        if clobber or not local_file.exists():
-            _logger.info("attempting to download histology file from flatiron")
-            assert self.one, "ONE required"
-            local_file.parent.mkdir(parents=True, exist_ok=True)
-            lab = self.one.get_details(self.ref_session_path)["lab"]
-            remote_file = f"{lab}/{self.ref_session_path.session_path_short()}/{local_file.name}"
-            try:
-                # the histology folder is not part of the standard endpoints, so mount it as its own
-                handler = ServerGlobusDataHandler(
-                    self.ref_session_path,
-                    {"input_files": [], "output_files": []},
-                    one=self.one,
-                )
-                endpoint_id = next(
-                    v["id"]
-                    for k, v in handler.globus.endpoints.items()
-                    if k.startswith("flatiron")
-                )
-                handler.globus.add_endpoint(
-                    endpoint_id, label="flatiron_histology", root_path="/histology/"
-                )
-                handler.globus.mv(
-                    "flatiron_histology",
-                    "local",
-                    [remote_file],
-                    ["/".join(local_file.parts[-5:])],
-                )
-                assert local_file.exists(), f"failed to download {remote_file} to {local_file}"
-            except Exception as e:
-                _logger.error(f"Failed to download via Globus: {e}, attempting via HTTP")
-                remote_file = f"{self.one.alyx._par.HTTP_DATA_SERVER}/histology/" + remote_file
-                _logger.warning(f"Using HTTP download for {remote_file}")
-                local_file = self.one.alyx.download_file(remote_file, target_dir=local_file.parent)
-                assert local_file.exists(), f"failed to download {remote_file} to {local_file}"
-
-        # whatever route got it here, it has to have landed where the loader reads it from
-        histology_path = self.reference_data_loader.histology.path
-        assert self.reference_data_loader.histology.available(), (
-            f"histology ended up at {local_file} rather than at {histology_path}"
-        )
-        return histology_path
+        lab = self.one.get_details(self.ref_session_path)["lab"]
+        remote = f"{lab}/{self.ref_session_path.session_path_short()}/{HISTOLOGY_FILENAME}"
+        try:
+            globus = ServerGlobusDataHandler(
+                self.ref_session_path, {"input_files": [], "output_files": []}, one=self.one
+            ).globus
+            # the histology folder is not part of the standard endpoints, so it is mounted as
+            # an endpoint of its own
+            endpoint_id = next(
+                v["id"] for k, v in globus.endpoints.items() if k.startswith("flatiron")
+            )
+            globus.add_endpoint(endpoint_id, label="flatiron_histology", root_path="/histology/")
+            # the destination is relative to the local endpoint's root, the Subjects folder:
+            # subject, date, number, collection and file
+            destination = histology.path.relative_to(globus.endpoints["local"]["root_path"])
+            histology.path.parent.mkdir(parents=True, exist_ok=True)
+            _logger.info("transferring %s over Globus to %s", remote, histology.path)
+            globus.mv("flatiron_histology", "local", [remote], [destination.as_posix()])
+            if not histology.available():
+                raise FileNotFoundError(f"the transfer of {remote} left no {histology.path}")
+        except Exception as e:
+            _logger.error(
+                "the Globus transfer of the histology failed, %s: %s; downloading it over HTTP",
+                type(e).__name__,
+                e,
+            )
+            return self.ensure_local_reference_session_histology(clobber=True)
+        self._log_staged(histology.path)
+        return histology.path
 
     def backup_file(self, filepath: Path) -> Path:
         """Copy a dataset into the backup folder, before it is overwritten.
