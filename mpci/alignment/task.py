@@ -147,8 +147,9 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         write_outputs : bool, optional
             If True, write the output datasets to disk. Default is False.
         register_data : bool, optional
-            If True, register the FOVs on Alyx and update the subject and surgery JSON
-            fields. Needs `write_outputs`, as it records what the run wrote. Default is False.
+            If True, register the FOVs on Alyx, and, on a HISTOLOGY run of the reference
+            session, the subject's craniotomy. Needs `write_outputs`, as it records what the run
+            wrote. Default is False.
         debug : bool, optional
             If True, downsample the pixel grid for faster debugging runs. Default is True.
         backup : bool, optional
@@ -718,13 +719,16 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             center_mlap = self.get_craniotomy_center(ref_img_histo_mlapdv)
             if self.write_outputs:
                 self.write_craniotomy_center(ref_image_meta, center_mlap)
-            # the center is the same for every session of the subject, so only the reference
-            # session, whose histology it is read from, writes it to Alyx
+            # the center and the brain normal are the same for every session of the subject, so
+            # only the reference session, whose histology they come from, writes them to Alyx.
+            # The projection's normal was taken at this same center
             is_reference_session = (
                 self.ref_session_path.session_parts == self.session_path.session_parts
             )
             if self.register_data and is_reference_session:
-                self.register_craniotomy_center(center_mlap)
+                self.register_subject_craniotomy(
+                    ref_image_meta, center_mlap, self.projection.plane.normal
+                )
 
             # carried over into this session's metadata, which is written once further below,
             # after the FOV locations have been added too
@@ -1331,8 +1335,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         of them this session's data supports is `infer_possible_corrections`'s job, and calling
         with a correction whose inputs are absent will fail rather than fall back.
 
-        When `register_data` is set, the surface normal at the craniotomy center is written to
-        the surgery JSON on Alyx as a side effect.
+        It only computes: nothing is written to disk or to Alyx.
 
         Parameters
         ----------
@@ -1534,9 +1537,6 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         center_mlapdv = atlas.get_dv_for_mlap(center_mlap[np.newaxis, :])[0]
         # and get the brain normal
         brain_normal = atlas.get_plane_at_point_mlap(*center_mlapdv[:-1]).normal
-        # updating the brain normal on alyx
-        if self.register_data:
-            self.register_brain_normal(raw_imaging_meta, brain_normal)
 
         # on a per session basis, the user marks the center of the craniotomy center
         # in scanimage with a circle (in the reference image)
@@ -1693,16 +1693,33 @@ class MesoscopeFOVAlignment(MesoscopeTask):
     # ##     ## ########    ##    ##     ##
     #
 
-    def register_craniotomy_center(self, center_mlap: np.ndarray) -> dict:
-        """Record the craniotomy center in the subject JSON on Alyx.
+    def register_subject_craniotomy(
+        self, ref_image_meta: dict, center_mlap: np.ndarray, brain_normal: np.ndarray
+    ) -> dict:
+        """Record the subject's craniotomy in its subject JSON on Alyx.
 
-        It is stored as `center_resolved` of the subject's craniotomy, in mm.
+        One write, merged into the subject's `craniotomy_00`, which is created if the subject has
+        none yet:
+        - `center`: the planned target, [ML, AP] in mm, from the craniotomy surgery's JSON, where
+          `update_craniotomy.py` records it;
+        - `center_resolved`: where the reference session's histology puts the craniotomy center,
+          [ML, AP] in mm;
+        - `surface_normal_unit_vector`: the atlas brain normal at that center.
+
+        Only a HISTOLOGY run of the reference session calls this, so the center and the normal
+        come from the same histology. A target in the reference stack metadata that differs from
+        the surgery's is logged as a warning.
 
         Parameters
         ----------
+        ref_image_meta : dict
+            This session's reference stack metadata, whose `centerMM` holds the target the rig
+            recorded.
         center_mlap : numpy.ndarray
             The (ml, ap) coordinates in μm of the craniotomy center, from
             `get_craniotomy_center`.
+        brain_normal : numpy.ndarray
+            Unit normal of the atlas surface at that center, shape (3,).
 
         Returns
         -------
@@ -1713,67 +1730,46 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         ------
         NotImplementedError
             If the subject has more than one craniotomy.
+        ValueError
+            If the subject's craniotomy surgery records no `craniotomy_00` target.
         """
         subject = self.session_path.subject
-        subject_json = self.one.alyx.rest("subjects", "read", id=subject)["json"]
-        if sum(k.startswith("craniotomy_") for k in subject_json.keys()) > 1:
+        subject_json = self.one.alyx.rest("subjects", "read", id=subject)["json"] or {}
+        if sum(str(k).startswith("craniotomy_") for k in subject_json) > 1:
             raise NotImplementedError("Multiple craniotomies found")
-        # json_field_update replaces whole top level keys, so the entry is sent complete
-        data = {
-            "craniotomy_00": {
-                **subject_json["craniotomy_00"],
-                "center_resolved": np.round(center_mlap / 1e3, 3).tolist(),
-            }
-        }
-        _logger.info("Updating craniotomy center in subject JSON for %s", subject)
-        return self.one.alyx.json_field_update("subjects", subject, data=data)
 
-    def register_brain_normal(self, meta: dict, normal_vector: np.ndarray) -> dict | None:
-        """Register the brain surface normal at the craniotomy center in the surgery JSON.
-
-        Formerly called `update_surgery_json`. Note that it does not update the surgery.
-
-        Adds the key 'surface_normal_unit_vector' to the most recent surgery JSON, containing the
-        provided three element vector.  The recorded craniotomy center must match the coordinates
-        in the provided meta file.
-
-        Parameters
-        ----------
-        meta : dict
-            The imaging meta data file containing the 'centerMM' key.
-        normal_vector : array_like
-            A three element unit vector normal to the surface of the craniotomy center.
-
-        Returns
-        -------
-        dict
-            The updated surgery record, or None if no surgeries found.
-        """
-        if not self.one or self.one.offline:
-            _logger.warning("failed to update surgery JSON: ONE offline")
-            return
-        # Update subject JSON with unit normal vector of craniotomy centre (used in histology)
-        subject = self.one.path2ref(self.session_path, parse=False)["subject"]
         surgeries = self.one.alyx.rest(
             "surgeries", "list", subject=subject, procedure="craniotomy"
         )
-        if not surgeries:
-            _logger.error(f'Surgery not found for subject "{subject}"')
-            return
-        surgery = surgeries[0]  # Check most recent surgery in list
-        center = (meta["centerMM"]["ML"], meta["centerMM"]["AP"])
-        match = (
-            k
-            for k, v in (surgery["json"] or {}).items()
-            if str(k).startswith("craniotomy") and np.allclose(v["center"], center)
+        target = next(
+            (
+                surgery["json"]["craniotomy_00"]["center"]
+                for surgery in surgeries
+                if "craniotomy_00" in (surgery["json"] or {})
+            ),
+            None,
         )
-        if (key := next(match, None)) is None:
-            _logger.error("Failed to update surgery JSON: no matching craniotomy found")
-            return surgery
-        data = {key: {**surgery["json"][key], "surface_normal_unit_vector": tuple(normal_vector)}}
-        if self.register_data:
-            surgery["json"] = self.one.alyx.json_field_update("subjects", subject, data=data)
-        return surgery
+        if target is None:
+            raise ValueError(f"no craniotomy_00 target in the craniotomy surgery of {subject}")
+        recorded = (ref_image_meta["centerMM"]["ML"], ref_image_meta["centerMM"]["AP"])
+        if not np.allclose(recorded, target):
+            _logger.warning(
+                "the reference stack metadata of %s records the craniotomy target %s, but the "
+                "craniotomy surgery %s",
+                self.session_path,
+                recorded,
+                tuple(target),
+            )
+
+        # json_field_update replaces whole top level keys, so the entry is sent complete
+        entry = {
+            **subject_json.get("craniotomy_00", {}),
+            "center": [float(value) for value in target],
+            "center_resolved": np.round(center_mlap / 1e3, 3).tolist(),
+            "surface_normal_unit_vector": [float(value) for value in brain_normal],
+        }
+        _logger.info("Updating the craniotomy in the subject JSON of %s", subject)
+        return self.one.alyx.json_field_update("subjects", subject, data={"craniotomy_00": entry})
 
     def delete_registered_fovs(self):
         """Delete this session's FOVs of the current provenance from Alyx.

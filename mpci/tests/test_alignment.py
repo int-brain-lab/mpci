@@ -795,7 +795,6 @@ class TestProcessing(AlignmentTestCase):
             mock.patch.object(
                 task, "register_reference_stacks", return_value=EuclideanTransform(np.eye(3))
             ),
-            mock.patch.object(task, "register_brain_normal") as surgery_mock,
             mock.patch(
                 "mpci.alignment.task.projections.project_down_from_surface",
                 side_effect=lambda coords_on_surface, atlas, coords_depths: coords_on_surface,
@@ -823,8 +822,6 @@ class TestProcessing(AlignmentTestCase):
             self.assertEqual((n_pixels, 2), coordinates["um_global"].shape)
             self.assertEqual((n_pixels, 3), coordinates["mlapdv"].shape)
             self.assertFalse(np.isnan(coordinates["mlapdv"]).any())
-        # register_data is off, so nothing is written back to Alyx
-        surgery_mock.assert_not_called()
 
     def align_without_corrections(self, task: MesoscopeFOVAlignment):
         """Run `align_FOVs` with every correction off, against a stand-in atlas.
@@ -921,6 +918,13 @@ class TestProcessing(AlignmentTestCase):
         remove_surface_points(self.session_path)
         projection, depths = self.align_without_corrections(task)
         self.assert_depths(projection, depths, 150.0)
+
+    def test_align_FOVs_writes_nothing_to_alyx(self):
+        """Test that align_FOVs only computes, even on a task that registers."""
+        task = self.make_task(write_outputs=True, register_data=True)
+        self.align_without_corrections(task)
+        task.one.alyx.json_field_update.assert_not_called()
+        task.one.alyx.rest.assert_not_called()
 
     def test_align_FOVs_with_a_given_depth_refuses_tilt_correct(self):
         """Test that the tilt correction can't run, as the given depth replaces the points."""
@@ -1152,7 +1156,7 @@ class TestProcessing(AlignmentTestCase):
                     register_data=register_data,
                 ),
                 mock.patch.object(
-                    MesoscopeFOVAlignment, "register_craniotomy_center"
+                    MesoscopeFOVAlignment, "register_subject_craniotomy"
                 ) as register_mock,
                 mock.patch.object(MesoscopeFOVAlignment, "register_fovs"),
             ):
@@ -1198,36 +1202,112 @@ class TestCraniotomyCenter(AlignmentTestCase):
         expected["centerMM"] |= {"ML_resolved": 2.4, "AP_resolved": -1.7}
         self.assertEqual(expected, written)
 
-    def test_register_craniotomy_center(self):
-        """Test that the center is added to the subject's craniotomy, keeping its other keys."""
+    def register(self, subject_json: dict | None, target: list, meta_target=(2.6, -2.0)):
+        """Run `register_subject_craniotomy` against a stand-in Alyx.
+
+        Parameters
+        ----------
+        subject_json : dict or None
+            The subject's JSON field as Alyx holds it.
+        target : list
+            The `craniotomy_00` center the craniotomy surgery records.
+        meta_target : tuple of float
+            The target the reference stack metadata records.
+
+        Returns
+        -------
+        dict
+            The `craniotomy_00` entry sent to Alyx.
+        """
         task = self.make_task(write_outputs=True, register_data=True)
-        craniotomy = {"center": [2.6, -2.0], "diameter": 5.0}
+        ref_image_meta = task.data_loader.reference_stack_metadata.load()
+        ref_image_meta["centerMM"]["ML"], ref_image_meta["centerMM"]["AP"] = meta_target
+
+        def rest(endpoint, action, **kwargs):
+            if endpoint == "subjects":
+                return {"json": subject_json}
+            return [{"json": {"craniotomy_00": {"center": target}}}]
+
         with (
-            mock.patch.object(
-                task.one.alyx, "rest", return_value={"json": {"craniotomy_00": craniotomy}}
-            ),
+            mock.patch.object(task.one.alyx, "rest", side_effect=rest),
             mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
         ):
-            task.register_craniotomy_center(np.array([2438.14, -1726.94]))
-
+            task.register_subject_craniotomy(
+                ref_image_meta, np.array([2438.14, -1726.94]), np.array([0.36, 0.12, 0.92])
+            )
         update_mock.assert_called_once()
         args, kwargs = update_mock.call_args
         self.assertEqual(("subjects", "SP000"), args)
-        sent = kwargs["data"]["craniotomy_00"]
-        np.testing.assert_allclose([2.438, -1.727], sent.pop("center_resolved"))
-        self.assertEqual(craniotomy, sent)
+        (entry,) = kwargs["data"].values()
+        self.assertEqual(["craniotomy_00"], list(kwargs["data"]))
+        return entry
 
-    def test_register_craniotomy_center_multiple_craniotomies(self):
-        """Test that a subject with more than one craniotomy is refused."""
+    def test_register_subject_craniotomy(self):
+        """Test that the center, its normal and the target are merged into the subject's entry."""
+        subject_json = {
+            "craniotomy_00": {
+                "center": [2.6, -2.0],
+                "surface_normal_unit_vector": [0, 0, 1],
+                "x": 1,
+            }
+        }
+        with self.assertNoLogs("mpci.alignment.task", "WARNING"):
+            entry = self.register(subject_json, target=[2.6, -2.0])
+
+        self.assertEqual([2.6, -2.0], entry["center"])
+        np.testing.assert_allclose([2.438, -1.727], entry["center_resolved"])
+        self.assertEqual([0.36, 0.12, 0.92], entry["surface_normal_unit_vector"])
+        # what only the subject's entry had is kept
+        self.assertEqual(1, entry["x"])
+
+    def test_register_subject_craniotomy_creates_the_entry(self):
+        """Test that a subject never registered before gets its craniotomy entry created."""
+        for subject_json in ({}, None):
+            with self.subTest(subject_json=subject_json):
+                entry = self.register(subject_json, target=[2.6, -2.0])
+                self.assertEqual(
+                    {"center", "center_resolved", "surface_normal_unit_vector"}, set(entry)
+                )
+
+    def test_register_subject_craniotomy_warns_about_a_different_target(self):
+        """Test that a metadata target differing from the surgery's is reported, not used."""
+        with self.assertLogs("mpci.alignment.task", "WARNING"):
+            entry = self.register({}, target=[2.6, -2.0], meta_target=(2.7, -2.6))
+        self.assertEqual([2.6, -2.0], entry["center"])
+
+    def test_register_subject_craniotomy_at_the_origin(self):
+        """Test that a target of (0, 0), a window on the midline at lambda, is like any other."""
+        with self.assertNoLogs("mpci.alignment.task", "WARNING"):
+            entry = self.register({}, target=[0.0, 0.0], meta_target=(0.0, 0.0))
+        self.assertEqual([0.0, 0.0], entry["center"])
+
+    def test_register_subject_craniotomy_refusals(self):
+        """Test that several craniotomies, or a surgery without a target, are refused."""
         task = self.make_task(write_outputs=True, register_data=True)
-        subject_json = {"json": {"craniotomy_00": {}, "craniotomy_01": {}}}
-        with (
-            mock.patch.object(task.one.alyx, "rest", return_value=subject_json),
-            mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
-            self.assertRaises(NotImplementedError),
-        ):
-            task.register_craniotomy_center(np.array([2438.14, -1726.94]))
-        update_mock.assert_not_called()
+        ref_image_meta = task.data_loader.reference_stack_metadata.load()
+        cases = {
+            "several craniotomies": (
+                {"craniotomy_00": {}, "craniotomy_01": {}},
+                [{"json": {"craniotomy_00": {"center": [2.6, -2.0]}}}],
+                NotImplementedError,
+            ),
+            "no target in the surgery": ({}, [{"json": {}}], ValueError),
+        }
+        for case, (subject_json, surgeries, error) in cases.items():
+            with self.subTest(case):
+
+                def rest(endpoint, action, subject_json=subject_json, surgeries=surgeries, **_):
+                    return {"json": subject_json} if endpoint == "subjects" else surgeries
+
+                with (
+                    mock.patch.object(task.one.alyx, "rest", side_effect=rest),
+                    mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
+                    self.assertRaises(error),
+                ):
+                    task.register_subject_craniotomy(
+                        ref_image_meta, np.array([2438.0, -1727.0]), np.array([0.0, 0.0, 1.0])
+                    )
+                update_mock.assert_not_called()
 
 
 class TestReferenceImageTools(unittest.TestCase):
@@ -1253,87 +1333,6 @@ class TestReferenceImageTools(unittest.TestCase):
 
 class TestAlyx(AlignmentTestCase):
     """Tests for the methods writing to Alyx."""
-
-    def test_register_brain_normal(self):
-        """Test that the surface normal is added to the craniotomy the metadata center matches.
-
-        Two craniotomies are offered, and the center in the metadata is given with a floating
-        point wobble, so that it is the `numpy.allclose` comparison that selects the second.
-        """
-        task = self.make_task(write_outputs=True, register_data=True)
-        normal_vector = np.array([0.5, 1.0, 0.0])
-        meta = {"centerMM": {"ML": 2.7, "AP": -1.30000000001}}
-        surgery = {
-            "json": {
-                "craniotomy_00": {"center": [1.0, -3.0]},
-                "craniotomy_01": {"center": [2.7, -1.3]},
-            }
-        }
-
-        task.one.path2ref.return_value = {"subject": "SP000"}
-        with (
-            mock.patch.object(task.one.alyx, "rest", return_value=[surgery, {}]),
-            mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
-        ):
-            result = task.register_brain_normal(meta, normal_vector)
-
-        expected = {
-            "craniotomy_01": {
-                "center": [2.7, -1.3],
-                "surface_normal_unit_vector": (0.5, 1.0, 0.0),
-            }
-        }
-        update_mock.assert_called_once_with("subjects", "SP000", data=expected)
-        self.assertIs(update_mock.return_value, result["json"])
-
-    def test_register_brain_normal_no_matching_craniotomy(self):
-        """Test that a metadata center matching no craniotomy is reported and changes nothing."""
-        task = self.make_task(write_outputs=True, register_data=True)
-        surgery = {"json": {"craniotomy_00": {"center": [1.0, -3.0]}}}
-
-        task.one.path2ref.return_value = {"subject": "SP000"}
-        with (
-            mock.patch.object(task.one.alyx, "rest", return_value=[surgery]),
-            mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
-            self.assertLogs("mpci.alignment.task", "ERROR"),
-        ):
-            result = task.register_brain_normal(
-                {"centerMM": {"ML": 0.0, "AP": 0.0}}, np.array([0.0, 0.0, 1.0])
-            )
-
-        # the surgery is handed back untouched
-        self.assertIs(surgery, result)
-        update_mock.assert_not_called()
-
-    def test_register_brain_normal_no_surgeries(self):
-        """Test that a subject without a craniotomy surgery is reported and returns nothing."""
-        task = self.make_task(write_outputs=True, register_data=True)
-
-        task.one.path2ref.return_value = {"subject": "SP000"}
-        with (
-            mock.patch.object(task.one.alyx, "rest", return_value=[]),
-            mock.patch.object(task.one.alyx, "json_field_update") as update_mock,
-            self.assertLogs("mpci.alignment.task", "ERROR"),
-        ):
-            result = task.register_brain_normal(raw_imaging_metadata(), np.array([0.0, 0.0, 1.0]))
-
-        self.assertIsNone(result)
-        update_mock.assert_not_called()
-
-    def test_register_brain_normal_offline(self):
-        """Test that an offline ONE is reported and Alyx is left alone."""
-        task = self.make_task(write_outputs=True, register_data=True)
-        # the constructor rejects an offline ONE, so it is only taken offline afterwards
-        task.one.offline = True
-
-        with (
-            mock.patch.object(task.one.alyx, "rest") as rest_mock,
-            self.assertLogs("mpci.alignment.task", "WARNING"),
-        ):
-            result = task.register_brain_normal(raw_imaging_metadata(), np.array([0.0, 0.0, 1.0]))
-
-        self.assertIsNone(result)
-        rest_mock.assert_not_called()
 
     def test_delete_registered_fovs(self):
         """Test that every FOV listed for this session and provenance is deleted."""
