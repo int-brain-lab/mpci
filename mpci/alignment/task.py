@@ -2018,7 +2018,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         # Map of ScanImage ROI UUID to Alyx ImageStack UUID.
         if not self.register_data:
             stack_ids = {i: uuid4() for i in slice_counts if slice_counts[i] > 1}
-            fov_data = {"session": self.session_path.as_posix(), "imaging_type": "mesoscope"}
+            session_fields = {"session": self.session_path.as_posix(), "imaging_type": "mesoscope"}
             session_fovs = []
         else:
             stack_ids = {
@@ -2026,18 +2026,17 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                 for i in slice_counts
                 if slice_counts[i] > 1
             }
-            fov_data = {"session": self.eid, "imaging_type": "mesoscope"}
-            session_fovs = self.one.alyx.rest(
-                "fields-of-view",
-                "list",
-                session=fov_data["session"],
-                imaging_type=fov_data["imaging_type"],
-            )
+            session_fields = {"session": self.eid, "imaging_type": "mesoscope"}
+            session_fovs = self.one.alyx.rest("fields-of-view", "list", **session_fields)
 
         for i, fov in enumerate(meta.get("FOV", [])):
             assert set(fov.keys()) >= {"MLAPDV", "nXnYnZ", "roiUUID"}
-            # Field of view
-            fov_data.update({"name": f"FOV_{i:02}", "stack": stack_ids.get(fov["roiUUID"])})
+            # Field of view: a payload of its own, as a dry run returns every one of them
+            fov_data = {
+                **session_fields,
+                "name": f"FOV_{i:02}",
+                "stack": stack_ids.get(fov["roiUUID"]),
+            }
             if not self.register_data:
                 _logger.debug(fov_data)
                 fov_data["location"] = []

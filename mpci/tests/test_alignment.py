@@ -1581,34 +1581,47 @@ class TestAlyx(AlignmentTestCase):
         self.assertEqual(("fields-of-view", "delete", "fov-0"), rest_mock.call_args_list[1][0])
         self.assertEqual(("fields-of-view", "delete", "fov-1"), rest_mock.call_args_list[2][0])
 
-    def test_register_fovs(self):
-        """Test the FOV registration, in dry mode, without hitting Alyx.
+    def registrable_meta(self, task: MesoscopeFOVAlignment) -> dict:
+        """Give every FOV of the fixture an ESTIMATE location and brain regions of its own.
 
-        NB: `check_integrity` has to be off; its block reads an 'id' key that dry-mode FOVs
-        do not have.
+        FOV i lies in the brain regions [0, i + 1], read back from its mean image file, so that
+        each location can be traced to its FOV.
+
+        Parameters
+        ----------
+        task : MesoscopeFOVAlignment
+            The task whose raw imaging metadata is loaded.
+
+        Returns
+        -------
+        dict
+            The raw imaging metadata, with the FOVs' locations.
         """
-        task = self.make_task()
         meta = task.data_loader.raw_imaging_metadata.load()
-        for fov in meta["FOV"]:
+        for i, fov in enumerate(meta["FOV"]):
             fov["MLAPDV"] = {"estimate": MLAPDV_CORNERS}
-        # the brain location IDs of the mean images are read back from disk
-        for i in range(N_FOV):
             fov_path = self.session_path / "alf" / f"FOV_{i:02}"
             fov_path.mkdir()
             filename = "mpciMeanImage.brainLocationIds_ccf_2017_estimate.npy"
-            np.save(fov_path / filename, np.array([0, 1, 2, 2, 4, 7], dtype=int))
+            np.save(fov_path / filename, np.array([0, i + 1, i + 1], dtype=int))
+        return meta
+
+    def test_register_fovs(self):
+        """Test the FOV registration in dry mode: every FOV's payload, without hitting Alyx."""
+        task = self.make_task()
+        meta = self.registrable_meta(task)
 
         with mock.patch.object(task.one.alyx, "rest") as rest_mock:
-            alyx_fovs = task.register_fovs(meta, Provenance.ESTIMATE, check_integrity=False)
+            alyx_fovs = task.register_fovs(meta, Provenance.ESTIMATE)
             rest_mock.assert_not_called()
 
-        self.assertEqual(N_FOV, len(alyx_fovs))
-        self.assertEqual(f"FOV_{N_FOV - 1:02}", alyx_fovs[-1]["name"])
-        (location,) = alyx_fovs[-1]["location"][-1:]
-        self.assertEqual("E", location["provenance"])
-        self.assertEqual([N_PX_PER_FOV, N_PX_PER_FOV, 1], location["n_xyz"])
-        self.assertEqual([0, 1, 2, 4, 7], location["brain_region"])
-        self.assertEqual([2317.2, 2862.7, 2317.3, 2862.7], location["x"])
+        self.assertEqual([f"FOV_{i:02}" for i in range(N_FOV)], [f["name"] for f in alyx_fovs])
+        for i, fov in enumerate(alyx_fovs):
+            (location,) = fov["location"]
+            self.assertEqual([0, i + 1], location["brain_region"])
+            self.assertEqual("E", location["provenance"])
+            self.assertEqual([N_PX_PER_FOV, N_PX_PER_FOV, 1], location["n_xyz"])
+            self.assertEqual([2317.2, 2862.7, 2317.3, 2862.7], location["x"])
 
     def test_register_fovs_refuses_corners_without_a_location(self):
         """Test that a NaN corner stops the registration before anything is sent to Alyx."""
@@ -1627,42 +1640,55 @@ class TestAlyx(AlignmentTestCase):
         self.assertIn("Nothing was sent to Alyx", str(context.exception))
 
     def test_register_fovs_live(self):
-        """Test the Alyx calls the FOV registration makes when `register_data` is on.
-
-        Only the first FOV of the fixture is registered: `register_fovs` reuses one `fov_data`
-        dict across iterations, so with several FOVs every recorded call would show the state
-        of the last one.
-        """
+        """Test the Alyx calls the FOV registration makes when `register_data` is on."""
         task = self.make_task(write_outputs=True, register_data=True)
-        meta = task.data_loader.raw_imaging_metadata.load()
-        meta["FOV"] = meta["FOV"][:1]
-        meta["FOV"][0]["MLAPDV"] = {"estimate": MLAPDV_CORNERS}
-        # the brain location IDs of the mean image are read back from disk
-        fov_path = self.session_path / "alf" / "FOV_00"
-        fov_path.mkdir()
-        filename = "mpciMeanImage.brainLocationIds_ccf_2017_estimate.npy"
-        np.save(fov_path / filename, np.array([0, 1, 2, 2, 4, 7], dtype=int))
+        meta = self.registrable_meta(task)
+        # FOVs 0 and 1 are two slices of one ScanImage ROI, which makes them an imaging stack
+        roi = meta["FOV"][0]["roiUUID"]
+        meta["FOV"][1]["roiUUID"] = roi
 
-        with mock.patch.object(task.one.alyx, "rest") as rest_mock:
-            task.register_fovs(meta, Provenance.ESTIMATE)
+        def rest(endpoint, action, **kwargs):
+            """Stand in for Alyx: nothing registered yet, and an id for everything created."""
+            if action == "list":
+                return []
+            data = kwargs["data"]
+            if endpoint == "imaging-stack":
+                return {"id": f"stack {data['name']}"}
+            if endpoint == "fields-of-view":
+                return {"id": f"fov {data['name']}", "location": []}
+            return {"id": f"location of {data['field_of_view']}"}
 
-        calls = rest_mock.call_args_list
-        # list + create the FOV, then list + create its location
-        self.assertEqual(4, len(calls))
-        # the listing comes first, to decide between patching and creating
-        self.assertEqual(("fields-of-view", "list"), calls[0][0])
-        self.assertEqual(("fields-of-view", "create"), calls[1][0])
-        expected = {
-            "session": task.eid,
-            "imaging_type": "mesoscope",
-            "name": "FOV_00",
-            "stack": None,  # a single slice per ROI, so no imaging stack is created
+        with mock.patch.object(task.one.alyx, "rest", side_effect=rest) as rest_mock:
+            alyx_fovs = task.register_fovs(meta, Provenance.ESTIMATE)
+
+        calls = [(c.args, c.kwargs.get("data")) for c in rest_mock.call_args_list]
+        created = {
+            endpoint: [data for args, data in calls if args == (endpoint, "create")]
+            for endpoint in ("imaging-stack", "fields-of-view", "fov-location")
         }
-        self.assertEqual({"data": expected}, calls[1][1])
+        self.assertEqual([{"name": roi}], created["imaging-stack"])
+        # the session's FOVs are listed before any is created, to decide between patch and create
+        listing = calls.index((("fields-of-view", "list"), None))
+        self.assertLess(listing, [args for args, _ in calls].index(("fields-of-view", "create")))
+        expected = [
+            {
+                "session": task.eid,
+                "imaging_type": "mesoscope",
+                "name": f"FOV_{i:02}",
+                "stack": f"stack {roi}" if i < 2 else None,
+            }
+            for i in range(N_FOV)
+        ]
+        self.assertEqual(expected, created["fields-of-view"])
 
-        self.assertEqual(("fov-location", "list"), calls[2][0])
-        self.assertEqual(("fov-location", "create"), calls[3][0])
-        location = calls[3][1]["data"]
+        # one location per FOV, attached to it, with its own brain regions
+        locations = created["fov-location"]
+        self.assertEqual(
+            [f"fov FOV_{i:02}" for i in range(N_FOV)], [d["field_of_view"] for d in locations]
+        )
+        self.assertEqual(
+            [[0, i + 1] for i in range(N_FOV)], [d["brain_region"] for d in locations]
+        )
         expected_keys = [
             "field_of_view",
             "default_provenance",
@@ -1674,15 +1700,20 @@ class TestAlyx(AlignmentTestCase):
             "z",
             "brain_region",
         ]
+        location = locations[0]
         self.assertCountEqual(expected_keys, location.keys())
-        self.assertIs(rest_mock.return_value.get("id"), location["field_of_view"])
         self.assertEqual("IBL-Allen", location["coordinate_system"])
         self.assertEqual("E", location["provenance"])
         self.assertEqual([N_PX_PER_FOV, N_PX_PER_FOV, 1], location["n_xyz"])
-        self.assertEqual([0, 1, 2, 4, 7], location["brain_region"])
         self.assertEqual([2317.2, 2862.7, 2317.3, 2862.7], location["x"])
         self.assertEqual([-1599.8, -1625.2, -2181.4, -2206.9], location["y"])
         self.assertEqual([-535.5, -748.7, -466.3, -679.4], location["z"])
+
+        # what comes back is Alyx's entries, each with its own location
+        self.assertEqual(
+            [[{"id": f"location of fov FOV_{i:02}"}] for i in range(N_FOV)],
+            [fov["location"] for fov in alyx_fovs],
+        )
 
 
 #
