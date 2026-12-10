@@ -195,6 +195,25 @@ def remove_surface_points(session_path: Path) -> None:
     path.write_text(json.dumps(meta))
 
 
+def set_stack_zs(session_path: Path, zs: list[float]) -> None:
+    """Rewrite the z positions of a fixture session's reference stack planes.
+
+    The metadata fixture has the 25 z positions of the real stack, but the fixture stack only
+    `N_STACK_PLANES` planes, so the planes have no depth until their z positions are set.
+
+    Parameters
+    ----------
+    session_path : pathlib.Path
+        Session written by `write_session_fixture`, whose reference stack metadata is rewritten.
+    zs : list of float
+        One z position per plane, in µm.
+    """
+    path = reference_meta_path(session_path)
+    meta = json.loads(path.read_text())
+    meta["scanImageParams"]["hStackManager"]["zs"] = zs
+    path.write_text(json.dumps(meta))
+
+
 def drop_cached_center(session_path: Path) -> None:
     """Remove the craniotomy center an earlier run cached in a fixture session's metadata.
 
@@ -808,6 +827,72 @@ class TestProcessing(AlignmentTestCase):
         self.assertEqual("orb_robust", params["method"])
         np.testing.assert_array_equal(np.eye(3), params["warp_matrix"])
 
+    def test_register_reference_stacks_pairs_planes_by_depth(self):
+        """Test that each plane is registered onto the reference stack at its depth."""
+        task = self.make_task()
+        with mock.patch(
+            "mpci.alignment.task.register_stacks", return_value=(EuclideanTransform(), {})
+        ) as register_mock:
+            task.register_reference_stacks(
+                task.data_loader.reference_stack.path(),
+                task.ensure_local_reference_session_reference_stack(),
+                # this session's stack starts one plane above the reference session's
+                plane_depths=(
+                    np.array([0.0, 25.0, 50.0, 75.0]),
+                    np.array([25.0, 50.0, 75.0, 100.0]),
+                ),
+            )
+
+        # both sessions have the same fixture stack, its first plane above the reference stack
+        full_stack = np.swapaxes(tifffile.imread(task.data_loader.reference_stack.path()), 1, 2)
+        stack, target_stack = register_mock.call_args[0]
+        np.testing.assert_array_equal(full_stack[1:], stack)
+        np.testing.assert_array_equal(full_stack[:3], target_stack)
+
+    def test_get_plane_depths_below_surface(self):
+        """Test that each stack's planes are measured from its own surface and cortical depth."""
+        for path in (self.session_path, self.ref_session_path):
+            set_stack_zs(path, [-50.0, -25.0, 0.0, 25.0])
+        # the reference session's points were picked 40 µm below its surface
+        reference_meta_path(self.ref_session_path).with_name(
+            "referenceImage.points.json"
+        ).write_text(
+            json.dumps({"points": reference_stack_metadata()["points"], "cortical_depth": 40})
+        )
+        depths, ref_depths = self.make_task().get_plane_depths_below_surface()
+
+        # the fixture points are on planes 2, 3 and 3
+        surface_z = np.mean([0.0, 25.0, 25.0])
+        np.testing.assert_allclose(depths, np.array([-50.0, -25.0, 0.0, 25.0]) - surface_z)
+        np.testing.assert_allclose(
+            ref_depths, np.array([-50.0, -25.0, 0.0, 25.0]) - surface_z + 40
+        )
+
+    def test_get_plane_depths_below_surface_without_points(self):
+        """Test that the planes are paired by index without the reference session's points."""
+        for path in (self.session_path, self.ref_session_path):
+            set_stack_zs(path, [-50.0, -25.0, 0.0, 25.0])
+        remove_surface_points(self.ref_session_path)
+        with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
+            self.assertIsNone(self.make_task().get_plane_depths_below_surface())
+        self.assertIn(f"no brain surface points for {self.ref_session_path}", logs.output[0])
+
+    def test_get_plane_depths_below_surface_with_a_given_depth(self):
+        """Test that the planes are paired by index when a depth replaces the points."""
+        for path in (self.session_path, self.ref_session_path):
+            set_stack_zs(path, [-50.0, -25.0, 0.0, 25.0])
+        task = self.make_task(depth_below_surface_um=150.0)
+        with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
+            self.assertIsNone(task.get_plane_depths_below_surface())
+        self.assertIn("paired by index", logs.output[0])
+
+    def test_get_plane_depths_below_surface_with_missing_planes(self):
+        """Test that the planes are paired by index when a stack has fewer planes than zs."""
+        # the fixture stacks have 4 planes, their metadata the 25 z positions of the real stack
+        with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
+            self.assertIsNone(self.make_task().get_plane_depths_below_surface())
+        self.assertIn("has 4 planes but 25 z positions", logs.output[0])
+
     def test_align_FOVs(self):
         """Test that every FOV gets a full set of coordinates, with all corrections enabled.
 
@@ -975,13 +1060,18 @@ class TestProcessing(AlignmentTestCase):
             np.testing.assert_array_equal(uncorrected.coordinates["in_brain"][index], in_brain)
 
     def test_align_FOVs_registers_any_other_session(self):
-        """Test that a session other than the reference session is registered onto it."""
+        """Test that a session other than the reference session is registered onto it by depth."""
         task = self.make_task()
-        with mock.patch.object(
-            task, "register_reference_stacks", return_value=EuclideanTransform()
-        ) as register_mock:
+        plane_depths = (np.zeros(N_STACK_PLANES), np.zeros(N_STACK_PLANES))
+        with (
+            mock.patch.object(
+                task, "register_reference_stacks", return_value=EuclideanTransform()
+            ) as register_mock,
+            mock.patch.object(task, "get_plane_depths_below_surface", return_value=plane_depths),
+        ):
             self.align_without_corrections(task, lateral_correct=True)
         register_mock.assert_called_once()
+        self.assertIs(plane_depths, register_mock.call_args.kwargs["plane_depths"])
 
     def test_align_FOVs_writes_nothing_to_alyx(self):
         """Test that align_FOVs only computes, even on a task that registers."""

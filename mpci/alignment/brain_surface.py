@@ -12,6 +12,80 @@ if TYPE_CHECKING:
     from mpci.loaders.local import BrainSurfacePoints
 
 
+def stack_plane_zs(ref_img_meta: dict) -> np.ndarray:
+    """Return the z position of every plane of a reference stack.
+
+    Parameters
+    ----------
+    ref_img_meta : dict
+        Reference image metadata.
+
+    Returns
+    -------
+    numpy.ndarray
+        The ScanImage z of each plane in µm, growing with depth, shape (n_planes,).
+    """
+    # NB: a stack of one plane has its zs stored as a scalar
+    return np.atleast_1d(ref_img_meta["scanImageParams"]["hStackManager"]["zs"]).astype(float)
+
+
+def _points_zs(brain_surface_points: BrainSurfacePoints, ref_img_meta: dict) -> np.ndarray:
+    """Return the z position of the stack plane each brain surface point was picked on.
+
+    Parameters
+    ----------
+    brain_surface_points : mpci.loaders.local.BrainSurfacePoints
+        The picked points, validated.
+    ref_img_meta : dict
+        Reference image metadata.
+
+    Returns
+    -------
+    numpy.ndarray
+        The ScanImage z of each point's plane in µm, growing with depth.
+
+    Raises
+    ------
+    ValueError
+        If a point was picked on a plane the stack does not have.
+    """
+    zs = stack_plane_zs(ref_img_meta)
+    stack_idx = brain_surface_points.stack_idx
+    if np.any(stack_idx >= len(zs)):
+        raise ValueError(
+            f"brain surface points were picked on stack planes {stack_idx.tolist()}, but the "
+            f"stack has {len(zs)} planes"
+        )
+    return zs[stack_idx]
+
+
+def get_surface_z(brain_surface_points: BrainSurfacePoints, ref_img_meta: dict) -> float:
+    """Return the z position of the brain surface at the picked points.
+
+    The points lie `cortical_depth` below the surface, so the surface is that far above the mean
+    z of their planes. This is the negated `dv_avg` of `get_brain_surface_normal`.
+
+    Parameters
+    ----------
+    brain_surface_points : mpci.loaders.local.BrainSurfacePoints
+        The picked points, validated, with the depth below the surface they were picked at.
+    ref_img_meta : dict
+        Reference image metadata.
+
+    Returns
+    -------
+    float
+        The surface's ScanImage z in µm, growing with depth, in the z of the stack's planes.
+
+    Raises
+    ------
+    ValueError
+        If a point was picked on a plane the stack does not have.
+    """
+    points_zs = _points_zs(brain_surface_points, ref_img_meta)
+    return float(np.mean(points_zs) - brain_surface_points.cortical_depth)
+
+
 # TODO follow the inversions of the z-axis through the code and check which ones to keep
 def get_brain_surface_normal(
     brain_surface_points: BrainSurfacePoints,
@@ -53,17 +127,10 @@ def get_brain_surface_normal(
     # is the same for all stack planes, check here:
     # (could be turned into an assertion)
     # fastz_pos = ref_img_meta["scanImageParams"]["hFastZ"]["position"]
-    # NB: a stack of one plane has its zs stored as a scalar
-    stack_planes_dv = -1 * np.atleast_1d(ref_img_meta["scanImageParams"]["hStackManager"]["zs"])
-    stack_idx = brain_surface_points.stack_idx
-    if np.any(stack_idx >= len(stack_planes_dv)):
-        raise ValueError(
-            f"brain surface points were picked on stack planes {stack_idx.tolist()}, but the "
-            f"stack has {len(stack_planes_dv)} planes"
-        )
-
-    # the points lie cortical_depth below the surface, and dv grows upwards
-    ref_points_dv = stack_planes_dv[stack_idx] + brain_surface_points.cortical_depth
+    # the points lie cortical_depth below the surface, and dv, the negated z, grows upwards
+    ref_points_dv = (
+        -1 * _points_zs(brain_surface_points, ref_img_meta) + brain_surface_points.cortical_depth
+    )
 
     # horizontally average plane between the selected surface points
     dv_avg = np.average(ref_points_dv)

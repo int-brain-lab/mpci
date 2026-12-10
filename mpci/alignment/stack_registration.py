@@ -3,6 +3,8 @@
 This is image registration, used for the session-to-session lateral correction of the FOV
 alignment; it is unrelated to registering datasets to Alyx. Both stacks have the shape
 (z, y, x), and plane z of one is assumed to show the same depth as plane z of the other.
+`pair_planes_by_depth` builds such stacks from the depth of every plane below the brain
+surface, interpolating the reference stack between its planes.
 
 The registration finds a single 2D transform for the whole stack, in pixel coordinates:
 1. each plane of both stacks is normalized to uint8 (1st to 99th percentile)
@@ -63,7 +65,8 @@ def register_stacks(
     Parameters
     ----------
     image_stack, ref_image_stack : ndarray, shape (Z, Y, X)
-        Assumes plane z in moving corresponds to plane z in reference.
+        Assumes plane z in moving corresponds to plane z in reference; see
+        `pair_planes_by_depth`.
     transform_type : {'euclidean', 'affine'}
     rng : int, numpy.random.Generator or None
         The seed or generator of the RANSAC sampling. The default fixed seed makes the same
@@ -136,6 +139,40 @@ def register_stacks(
         }
     else:
         return model
+
+
+def pair_planes_by_depth(
+    image_stack: np.ndarray,
+    depths: np.ndarray,
+    ref_image_stack: np.ndarray,
+    ref_depths: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pair every plane of a stack with the reference stack at the same depth below the surface.
+
+    The reference stack is interpolated linearly between its two planes nearest to that depth.
+    The planes of `image_stack` whose depth lies outside the reference stack are dropped.
+
+    Parameters
+    ----------
+    image_stack, ref_image_stack : ndarray, shape (Z, Y, X)
+        The moving stack and the reference stack; their numbers of planes may differ.
+    depths, ref_depths : ndarray, shape (Z,)
+        The depth of every plane of each stack below its brain surface in µm, increasing.
+
+    Returns
+    -------
+    planes, ref_planes : ndarray, shape (N, Y, X)
+        The planes of `image_stack` within the reference stack's depths, and the reference stack
+        at those depths, so that plane z of one shows the depth of plane z of the other.
+    """
+    inside = (depths >= ref_depths[0]) & (depths <= ref_depths[-1])
+    # the fractional index into the reference stack of every depth
+    position = np.interp(depths[inside], ref_depths, np.arange(len(ref_depths)))
+    lower = np.floor(position).astype(int)
+    upper = np.minimum(lower + 1, len(ref_depths) - 1)
+    weight = (position - lower)[:, np.newaxis, np.newaxis]
+    ref_planes = (1 - weight) * ref_image_stack[lower] + weight * ref_image_stack[upper]
+    return image_stack[inside], ref_planes.astype(np.float32)
 
 
 def apply_transform(

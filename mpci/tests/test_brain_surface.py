@@ -4,7 +4,11 @@ import unittest
 
 import numpy as np
 
-from mpci.alignment.brain_surface import get_brain_surface_normal
+from mpci.alignment.brain_surface import (
+    get_brain_surface_normal,
+    get_surface_z,
+    stack_plane_zs,
+)
 from mpci.loaders.local import BrainSurfacePoints
 
 
@@ -43,6 +47,18 @@ class TestCorticalDepth(unittest.TestCase):
         """Without a depth, dv_avg is the mean dv (negated z) of the points' planes."""
         _, _, dv = self.fit()
         self.assertAlmostEqual(dv, np.mean([300.0, 300.0, 275.0]))
+
+    def test_surface_z(self):
+        """The surface z is the mean z of the points' planes, moved up: the negated dv_avg."""
+        record = BrainSurfacePoints(points=self.points, cortical_depth=100.0, source="file")
+        surface_z = get_surface_z(record, self.meta)
+        self.assertAlmostEqual(surface_z, np.mean([-300.0, -300.0, -275.0]) - 100.0)
+        self.assertAlmostEqual(surface_z, -self.fit(cortical_depth=100.0)[2])
+
+    def test_stack_plane_zs_of_a_single_plane(self):
+        """A stack of one plane has its z stored as a scalar."""
+        meta = {"scanImageParams": {"hStackManager": {"zs": -300.0}}}
+        np.testing.assert_array_equal([-300.0], stack_plane_zs(meta))
 
     def test_a_plane_the_stack_does_not_have(self):
         """A point picked on a plane beyond the stack can't be placed in depth."""

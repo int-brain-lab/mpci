@@ -37,6 +37,7 @@ from mpci.alignment.stack_registration import (
     apply_transform,
     evaluate,
     inspect_registration_delta,
+    pair_planes_by_depth,
     plot_keypoints,
     register_stacks,
 )
@@ -1029,10 +1030,67 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         )
         return interpolator
 
+    def get_plane_depths_below_surface(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return the depth below the brain surface of every plane of both reference stacks.
+
+        The lateral correction pairs the planes of this session's reference stack with those of
+        the reference session's by these depths. Each stack's surface is placed with its own
+        brain surface points, cortical depth included.
+
+        Returns
+        -------
+        tuple of numpy.ndarray, or None
+            The depths of this session's planes and of the reference session's, in µm, positive
+            below the surface. None, with a warning, where the depths of either stack are
+            unknown: without brain surface points, with a depth given to the task in place of
+            this session's points, or with a plane count that does not match the stack's z
+            positions.
+        """
+        if self.depth_below_surface_um is not None:
+            _logger.warning(
+                "a depth below the surface was given in place of the brain surface points of "
+                "%s: the reference stacks' planes are paired by index",
+                self.session_path,
+            )
+            return None
+
+        depths = []
+        for session_path, loader in (
+            (self.session_path, self.data_loader),
+            (self.ref_session_path, self.reference_data_loader),
+        ):
+            surface_points = loader.brain_surface_points
+            if not surface_points.available():
+                _logger.warning(
+                    "no brain surface points for %s: the reference stacks' planes are paired by "
+                    "index",
+                    session_path,
+                )
+                return None
+            # points that are there but invalid raise here
+            brain_surface_points = surface_points.load()
+            surface_points.validate(brain_surface_points)
+
+            stack_meta = loader.reference_stack_metadata.load()
+            zs = brain_surface.stack_plane_zs(stack_meta)
+            n_planes = loader.reference_stack.shape()[0]
+            if len(zs) != n_planes:
+                _logger.warning(
+                    "the reference stack of %s has %d planes but %d z positions, so the depth "
+                    "of its planes is unknown: the reference stacks' planes are paired by index",
+                    session_path,
+                    n_planes,
+                    len(zs),
+                )
+                return None
+            depths.append(zs - brain_surface.get_surface_z(brain_surface_points, stack_meta))
+        return depths[0], depths[1]
+
     def register_reference_stacks(
         self,
         ref_stack_path: str | Path,
         ref_sess_ref_stack_path: str | Path,
+        plane_depths: tuple[np.ndarray, np.ndarray] | None = None,
         display: bool = False,
         save_plots: bool = False,
         save_transform: bool = False,
@@ -1047,6 +1105,11 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             Path of this session's reference stack, the stack that is being moved.
         ref_sess_ref_stack_path : str or pathlib.Path
             Path of the reference session's reference stack, the target of the registration.
+        plane_depths : tuple of numpy.ndarray, optional
+            The depth below the brain surface of every plane of this session's stack and of the
+            reference session's, as from `get_plane_depths_below_surface`. The planes are paired
+            by these depths; without them, plane z of one stack is paired with plane z of the
+            other.
         display : bool
             If True, build the registration delta animation and the keypoint plot.
         save_plots : bool
@@ -1076,6 +1139,23 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             # swap Y and X to bring both stacks into the same convention
             img_data[key] = np.swapaxes(tifffile.imread(path), 1, 2)
             # img_data[key] = preprocess_vasculature(img_data[key]).astype("int16")
+
+        # from here on, plane z of one stack shows the same depth as plane z of the other
+        if plane_depths is not None:
+            depths, ref_depths = plane_depths
+            img_data["stack"], img_data["target_stack"] = pair_planes_by_depth(
+                img_data["stack"], depths, img_data["target_stack"], ref_depths
+            )
+            _logger.info(
+                "paired %d of %d planes by their depth below the brain surface: this session's "
+                "stack spans %.0f to %.0f µm, the reference session's %.0f to %.0f µm",
+                len(img_data["stack"]),
+                len(depths),
+                depths[0],
+                depths[-1],
+                ref_depths[0],
+                ref_depths[-1],
+            )
 
         # find and apply transform
         ref_transform, reg_details = register_stacks(
@@ -1513,6 +1593,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                 ref_transform = self.register_reference_stacks(
                     self.data_loader.reference_stack.path(),
                     self.ensure_local_reference_session_reference_stack(),
+                    plane_depths=self.get_plane_depths_below_surface(),
                 )
 
         if use_histology:
