@@ -21,7 +21,18 @@ from unittest import mock
 
 import numpy as np
 import tifffile
-from ibl_brain_transforms.transforms import Atlas2Sample
+
+# the optional mpci[alignment] extra: without it, these tests are skipped
+try:
+    import plane2brain  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("needs the optional mpci[alignment] extra")
+
+# of that extra, only loading the histology transform needs ibl-brain-transforms
+try:
+    from ibl_brain_transforms.transforms import Atlas2Sample
+except ImportError:
+    Atlas2Sample = None
 
 from mpci.loaders.local import (
     BrainSurfacePoints,
@@ -587,7 +598,7 @@ class TestHistologyTransform(LoaderTestCase):
     """Tests for the brainregister registration of the subject's cleared brain."""
 
     def test_reads_the_registration_folder(self):
-        """Test that the folder is known before it exists, and loads as sample -> atlas."""
+        """Test that the folder is known before it exists, and available once it does."""
         # kept with the histology, in the reference session's reference collection
         source = HistologyTransformLoader(self.reference_path)
         expected = self.reference_path / HISTOLOGY_TRANSFORM_FOLDER
@@ -596,6 +607,12 @@ class TestHistologyTransform(LoaderTestCase):
 
         shutil.copytree(TRANSFORM_FIXTURE_PATH, expected)
         self.assertTrue(source.available())
+
+    @unittest.skipIf(Atlas2Sample is None, "needs the optional ibl-brain-transforms")
+    def test_loads_the_registration(self):
+        """Test that the registration folder loads as sample -> atlas."""
+        source = HistologyTransformLoader(self.reference_path)
+        shutil.copytree(TRANSFORM_FIXTURE_PATH, self.reference_path / HISTOLOGY_TRANSFORM_FOLDER)
         self.assertIsInstance(source.load(), Atlas2Sample)
 
 

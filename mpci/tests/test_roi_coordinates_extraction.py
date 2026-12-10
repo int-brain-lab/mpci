@@ -12,6 +12,12 @@ from pathlib import Path
 
 import numpy as np
 
+# the optional mpci[alignment] extra: without it, these tests are skipped
+try:
+    import plane2brain  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("needs the optional mpci[alignment] extra")
+
 from mpci.alyx.tasks import Provenance
 from mpci.roi.task import ROICoordinatesExtraction
 from mpci.tests.test_alignment import RAW_IMAGING_META_FILE, mock_one

@@ -4,6 +4,12 @@ import unittest
 
 import numpy as np
 
+# the optional mpci[alignment] extra: without it, these tests are skipped
+try:
+    import plane2brain  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("needs the optional mpci[alignment] extra")
+
 from mpci.alignment.brain_surface import (
     get_brain_surface_normal,
     get_surface_z,

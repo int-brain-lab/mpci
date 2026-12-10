@@ -36,6 +36,12 @@ from one.alf.path import ALFPath
 from one.api import ONE
 from skimage.transform import EuclideanTransform
 
+# the optional mpci[alignment] extra: without it, these tests are skipped
+try:
+    import plane2brain  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest("needs the optional mpci[alignment] extra")
+
 from mpci.alignment import reference_image_tools
 from mpci.alignment.stack_registration import StackRegistrationError
 from mpci.alignment.task import MesoscopeFOVAlignment

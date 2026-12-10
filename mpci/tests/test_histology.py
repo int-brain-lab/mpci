@@ -4,10 +4,16 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from ibl_brain_transforms.coordinate_systems import convert
-from ibl_brain_transforms.io import read_elastix_parameters, read_transform
 from iblatlas.atlas import MRITorontoAtlas
 from scipy.spatial.transform import Rotation
+
+# the optional mpci[alignment] extra: without it, these tests are skipped
+try:
+    import plane2brain  # noqa: F401
+    from ibl_brain_transforms.coordinate_systems import convert
+    from ibl_brain_transforms.io import read_elastix_parameters, read_transform
+except ImportError:
+    raise unittest.SkipTest("needs the optional mpci[alignment] extra")
 
 from mpci.alignment.histology import (
     axis_in_sample,

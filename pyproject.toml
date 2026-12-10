@@ -12,7 +12,6 @@ authors = [
 requires-python = ">=3.11"
 license = {text = "MIT"}
 dependencies = [
-    #"plane2brain @ git+https://github.com/int-brain-lab/plane2brain.git",
     "ibllib @ git+https://github.com/int-brain-lab/ibllib.git@develop",
     "numpy",
     "pandas",
@@ -31,6 +30,12 @@ dependencies = [
 [project.optional-dependencies]
 suite2p = [
     "suite2p @ git+https://github.com/samupicard/suite2p.git"
+]
+
+# the FOV alignment and the ROI coordinates, which run outside of the pipeline
+alignment = [
+    "plane2brain @ git+https://github.com/int-brain-lab/plane2brain.git",
+    "ibl-brain-transforms @ git+https://github.com/int-brain-lab/ibl-brain-transforms.git"
 ]
 
 masknmf = [
