@@ -1057,6 +1057,12 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             unknown: without brain surface points, with a depth given to the task in place of
             this session's points, or with a plane count that does not match the stack's z
             positions.
+
+        Raises
+        ------
+        ValueError
+            If the planes of either stack mix depths, see
+            `mpci.alignment.brain_surface.check_stack_planes`.
         """
         if self.depth_below_surface_um is not None:
             _logger.warning(
@@ -1531,7 +1537,9 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             If `histology_3d` is set without `use_histology` or without `tilt_correct`; if
             `lateral_correct` is set without `use_histology`; if `tilt_correct` is set while the
             task was given `depth_below_surface_um`; if the task was given no depth and the
-            session has no brain surface points; or if its points are invalid.
+            session has no brain surface points; if its points are invalid; or if the planes of
+            a reference stack that is used mix depths (see
+            `mpci.alignment.brain_surface.check_stack_planes`).
         """
         if histology_3d and not use_histology:
             raise ValueError("histology_3d needs use_histology")
@@ -1657,6 +1665,16 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                 ref_transform = EuclideanTransform()
             else:
                 _logger.info("Applying lateral correction by registering reference stacks")
+                # a stack whose planes mix depths can't be registered, neither by depth nor by
+                # index; checked here, as without points or with a given depth no z is read
+                for session_path, loader in (
+                    (self.session_path, self.data_loader),
+                    (self.ref_session_path, self.reference_data_loader),
+                ):
+                    brain_surface.check_stack_planes(
+                        loader.reference_stack_metadata.load(),
+                        stack=f"the reference stack of {session_path}",
+                    )
                 # get the transform for session to session correction
                 ref_transform = self.register_reference_stacks(
                     self.data_loader.reference_stack.path(),

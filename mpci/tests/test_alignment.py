@@ -21,6 +21,7 @@ be read from them rather than chosen.
 
 import inspect
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -235,6 +236,22 @@ def set_stack_zs(session_path: Path, zs: list[float]) -> None:
     path = reference_meta_path(session_path)
     meta = json.loads(path.read_text())
     meta["scanImageParams"]["hStackManager"]["zs"] = zs
+    path.write_text(json.dumps(meta))
+
+
+def set_saved_channels(session_path: Path, channels: list[int]) -> None:
+    """Rewrite the channels a fixture session's reference stack saved.
+
+    Parameters
+    ----------
+    session_path : pathlib.Path
+        Session written by `write_session_fixture`, whose reference stack metadata is rewritten.
+    channels : list of int
+        The saved channels; the fixture, like the rig, saves channel 2 alone.
+    """
+    path = reference_meta_path(session_path)
+    meta = json.loads(path.read_text())
+    meta["channelSaved"] = channels
     path.write_text(json.dumps(meta))
 
 
@@ -1145,6 +1162,49 @@ class TestProcessing(AlignmentTestCase):
             self.align_without_corrections(task, use_histology=True, lateral_correct=True)
         register_mock.assert_called_once()
         self.assertIs(plane_depths, register_mock.call_args.kwargs["plane_depths"])
+
+    def test_align_FOVs_refuses_surface_points_on_a_stack_whose_planes_mix_depths(self):
+        """Test that the points of a stack whose planes mix depths are given no depth."""
+        set_saved_channels(self.session_path, [1, 2])
+        with self.assertRaisesRegex(ValueError, "mix depths: it saved 2 channels"):
+            self.align_without_corrections(self.make_task())
+
+    def test_align_FOVs_refuses_to_register_a_stack_of_several_frames_per_slice(self):
+        """Test that this session's stack isn't registered if its planes mix depths.
+
+        A depth given to the task replaces the brain surface points, so that no plane's z is
+        read before the registration.
+        """
+        set_stack_zs(self.session_path, [-50.0, -50.0, -25.0, -25.0])
+        task = self.make_task(depth_below_surface_um=150.0)
+        with (
+            mock.patch.object(task, "register_reference_stacks") as register_mock,
+            self.assertLogs("mpci.alignment.task", "WARNING"),
+            self.assertRaisesRegex(
+                ValueError,
+                re.escape(f"the planes of the reference stack of {self.session_path} mix depths")
+                + ".*4 z positions hold 2 depths",
+            ),
+        ):
+            self.align_without_corrections(task, use_histology=True, lateral_correct=True)
+        register_mock.assert_not_called()
+
+    def test_align_FOVs_refuses_to_register_onto_a_reference_stack_of_two_channels(self):
+        """Test that no session is registered onto a reference stack whose planes mix depths."""
+        set_saved_channels(self.ref_session_path, [1, 2])
+        task = self.make_task(depth_below_surface_um=150.0)
+        with (
+            mock.patch.object(task, "register_reference_stacks") as register_mock,
+            self.assertLogs("mpci.alignment.task", "WARNING"),
+            self.assertRaisesRegex(
+                ValueError,
+                re.escape(
+                    f"the planes of the reference stack of {self.ref_session_path} mix depths"
+                ),
+            ),
+        ):
+            self.align_without_corrections(task, use_histology=True, lateral_correct=True)
+        register_mock.assert_not_called()
 
     def test_align_FOVs_lateral_correct_needs_use_histology(self):
         """Test that the lateral correction can't run without the histology, which it serves."""

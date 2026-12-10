@@ -12,8 +12,52 @@ if TYPE_CHECKING:
     from mpci.loaders.local import BrainSurfacePoints
 
 
+def check_stack_planes(ref_img_meta: dict, stack: str = "the reference stack") -> None:
+    """Check that every plane of a reference stack holds one depth.
+
+    The rig's stitcher (`meanImgFromSItiff_stack.m`) averages every n-th raw frame into a
+    plane, n being the number of distinct z positions. That gives one depth per plane only if
+    a volume holds one frame per depth, of one channel. With several frames per slice, the
+    metadata's `zs` repeat each depth, and with more than one channel saved, the channels are
+    interleaved frame by frame: either way, every n-th frame falls on other depths, and the
+    planes mix depths or come out of order, so that no z describes them.
+
+    Parameters
+    ----------
+    ref_img_meta : dict
+        Reference image metadata.
+    stack : str
+        Which stack this is, for the error message.
+
+    Raises
+    ------
+    ValueError
+        If the stack was taken with several frames per slice, or saved more than one channel.
+    """
+    zs = np.atleast_1d(ref_img_meta["scanImageParams"]["hStackManager"]["zs"])
+    channels = np.atleast_1d(ref_img_meta["channelSaved"])
+    n_depths = len(np.unique(zs))
+    reasons = []
+    if n_depths < len(zs):
+        reasons.append(
+            f"its {len(zs)} z positions hold {n_depths} depths, so it took several frames per "
+            "slice"
+        )
+    if channels.size > 1:
+        reasons.append(f"it saved {channels.size} channels, {channels.tolist()}")
+    if reasons:
+        raise ValueError(
+            f"the planes of {stack} mix depths: {'; '.join(reasons)}. The stitcher averages "
+            "every n-th frame into a plane, n being the number of depths, which takes one frame "
+            "per depth of one channel: the stack has to be stitched again from its raw frames"
+        )
+
+
 def stack_plane_zs(ref_img_meta: dict) -> np.ndarray:
     """Return the z position of every plane of a reference stack.
+
+    Plane k of the stitched stack is at the k-th entry of the metadata's `zs`: the stitcher
+    writes the planes in the order the stack was taken, see `check_stack_planes`.
 
     Parameters
     ----------
@@ -24,7 +68,13 @@ def stack_plane_zs(ref_img_meta: dict) -> np.ndarray:
     -------
     numpy.ndarray
         The ScanImage z of each plane in µm, growing with depth, shape (n_planes,).
+
+    Raises
+    ------
+    ValueError
+        If the stack's planes mix depths, see `check_stack_planes`.
     """
+    check_stack_planes(ref_img_meta)
     # NB: a stack of one plane has its zs stored as a scalar
     return np.atleast_1d(ref_img_meta["scanImageParams"]["hStackManager"]["zs"]).astype(float)
 
@@ -47,7 +97,8 @@ def _points_zs(brain_surface_points: BrainSurfacePoints, ref_img_meta: dict) -> 
     Raises
     ------
     ValueError
-        If a point was picked on a plane the stack does not have.
+        If a point was picked on a plane the stack does not have, or if the stack's planes mix
+        depths, see `check_stack_planes`.
     """
     zs = stack_plane_zs(ref_img_meta)
     stack_idx = brain_surface_points.stack_idx
@@ -80,7 +131,8 @@ def get_surface_z(brain_surface_points: BrainSurfacePoints, ref_img_meta: dict) 
     Raises
     ------
     ValueError
-        If a point was picked on a plane the stack does not have.
+        If a point was picked on a plane the stack does not have, or if the stack's planes mix
+        depths, see `check_stack_planes`.
     """
     points_zs = _points_zs(brain_surface_points, ref_img_meta)
     return float(np.mean(points_zs) - brain_surface_points.cortical_depth)
@@ -121,7 +173,8 @@ def get_brain_surface_normal(
     Raises
     ------
     ValueError
-        If a point was picked on a plane the stack does not have.
+        If a point was picked on a plane the stack does not have, or if the stack's planes mix
+        depths, see `check_stack_planes`.
     """
     # the position of the voice coil (for z offset calculation)
     # is the same for all stack planes, check here:
