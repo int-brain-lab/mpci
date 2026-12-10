@@ -34,9 +34,11 @@ from ibllib.oneibl.data_handlers import (
 
 from mpci.alignment import brain_surface, reference_image_tools
 from mpci.alignment.stack_registration import (
+    StackRegistrationError,
     apply_transform,
     evaluate,
     inspect_registration_delta,
+    overlap_mask,
     pair_planes_by_depth,
     plot_keypoints,
     register_stacks,
@@ -1122,6 +1124,8 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         -------
         skimage.transform.ProjectiveTransform
             Transform mapping coordinates of this session's stack onto the reference session's.
+            The identity, with a warning, where the registration fails or makes the match of
+            the paired planes worse.
         """
         # TODO refactor, and settle on where the transform output should be stored
         _logger.info(
@@ -1158,32 +1162,56 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             )
 
         # find and apply transform
-        ref_transform, reg_details = register_stacks(
-            img_data["stack"],
-            img_data["target_stack"],
-            transform_type="euclidean",
-            return_details=True,
-        )
+        try:
+            ref_transform, reg_details = register_stacks(
+                img_data["stack"],
+                img_data["target_stack"],
+                transform_type="euclidean",
+                return_details=True,
+            )
+        except StackRegistrationError as e:
+            _logger.warning(
+                "the reference stack registration failed, so no lateral correction is applied: %s",
+                e,
+            )
+            return EuclideanTransform()
         # NB: 'affine' is worse overall, but better when registering a single plane
 
         img_data["aligned"] = apply_transform(img_data["stack"], ref_transform)
 
-        # score the transform by normalized cross-correlation, before and after
-        ncc_before = evaluate(img_data["stack"], img_data["target_stack"])
-        ncc_after = evaluate(img_data["aligned"], img_data["target_stack"])
-        _logger.debug(
-            "reference stack registration: ncc before=%.4f, after=%.4f, translation=%s, "
-            "rotation=%.4f",
-            ncc_before.mean(),
-            ncc_after.mean(),
+        # score the transform by the normalized cross-correlation of the paired planes, before
+        # and after, both within the pixels the warped stack has data in
+        mask = np.broadcast_to(
+            overlap_mask(img_data["stack"].shape[1:], ref_transform), img_data["stack"].shape
+        )
+        ncc_before = evaluate(img_data["stack"], img_data["target_stack"], mask).mean()
+        ncc_after = evaluate(img_data["aligned"], img_data["target_stack"], mask).mean()
+        applied = ncc_after >= ncc_before
+        _logger.info(
+            "reference stack registration: translation %s px, rotation %.4f rad from %d of %d "
+            "keypoint matches; ncc of the %d paired planes %.4f before, %.4f after",
             ref_transform.translation,
             ref_transform.rotation,
+            reg_details["inliers"].sum(),
+            len(reg_details["inliers"]),
+            len(img_data["stack"]),
+            ncc_before,
+            ncc_after,
         )
+        if not applied:
+            _logger.warning(
+                "the reference stack registration makes the match worse (ncc %.4f before, "
+                "%.4f after), so no lateral correction is applied",
+                ncc_before,
+                ncc_after,
+            )
 
         params = {
             "translation": ref_transform.translation,
             "rotation": ref_transform.rotation,
-            "quality_ncc": ncc_after.mean(),
+            "quality_ncc": ncc_after,
+            "quality_ncc_before": ncc_before,
+            "applied": bool(applied),
             "warp_matrix": np.array(ref_transform),
             "method": "orb_robust",
         }
@@ -1242,7 +1270,8 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             with open(save_path, "w") as fp:
                 json.dump(params, fp, indent=4)
 
-        return ref_transform  # the output signature might still change
+        # the output signature might still change
+        return ref_transform if applied else EuclideanTransform()
 
     def get_fov_map(self, raw_imaging_meta: dict) -> pd.DataFrame:
         """Map this session's FOVs onto the ScanImage Roi and slice each was imaged at.

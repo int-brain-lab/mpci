@@ -37,6 +37,7 @@ from one.api import ONE
 from skimage.transform import EuclideanTransform
 
 from mpci.alignment import reference_image_tools
+from mpci.alignment.stack_registration import StackRegistrationError
 from mpci.alignment.task import MesoscopeFOVAlignment
 from mpci.alyx.tasks import Provenance
 from mpci.loaders.local import HistologyLoader
@@ -56,6 +57,9 @@ N_STACK_PLANES = 4
 
 # the stride align_FOVs applies to the pixel grid when run with debug=True
 DEBUG_DOWNSAMPLE = 128
+
+# what a mocked register_stacks reports besides the transform: enough RANSAC inliers
+REGISTRATION_DETAILS = {"inliers": np.ones(150, dtype=bool)}
 
 
 def raw_imaging_metadata() -> dict:
@@ -802,7 +806,8 @@ class TestProcessing(AlignmentTestCase):
         transform = EuclideanTransform(np.eye(3))
         with (
             mock.patch(
-                "mpci.alignment.task.register_stacks", return_value=(transform, {})
+                "mpci.alignment.task.register_stacks",
+                return_value=(transform, REGISTRATION_DETAILS),
             ) as register_mock,
             mock.patch("mpci.alignment.task.apply_transform", side_effect=lambda stack, _: stack),
             mock.patch("mpci.alignment.task.evaluate", return_value=np.array([0.9])),
@@ -824,14 +829,64 @@ class TestProcessing(AlignmentTestCase):
             (self.session_path / "alf" / "_gr_registration_keypoints.json").read_text()
         )
         self.assertEqual(0.9, params["quality_ncc"])
+        self.assertTrue(params["applied"])
         self.assertEqual("orb_robust", params["method"])
         np.testing.assert_array_equal(np.eye(3), params["warp_matrix"])
+
+    def test_register_reference_stacks_when_the_match_gets_worse(self):
+        """Test that a transform that makes the match worse is not applied, with a warning."""
+        task = self.make_task()
+        transform = EuclideanTransform(translation=(3.0, 4.0))
+        with (
+            mock.patch(
+                "mpci.alignment.task.register_stacks",
+                return_value=(transform, REGISTRATION_DETAILS),
+            ),
+            mock.patch("mpci.alignment.task.apply_transform", side_effect=lambda stack, _: stack),
+            mock.patch(
+                "mpci.alignment.task.evaluate", side_effect=[np.array([0.8]), np.array([0.7])]
+            ),
+            self.assertLogs("mpci.alignment.task", "WARNING") as logs,
+        ):
+            result = task.register_reference_stacks(
+                task.data_loader.reference_stack.path(),
+                task.ensure_local_reference_session_reference_stack(),
+                save_transform=True,
+            )
+
+        np.testing.assert_array_equal(np.eye(3), result.params)
+        self.assertIn("makes the match worse", logs.output[0])
+        # the rejected transform is still recorded
+        params = json.loads(
+            (self.session_path / "alf" / "_gr_registration_keypoints.json").read_text()
+        )
+        self.assertFalse(params["applied"])
+        np.testing.assert_array_equal(transform.params, params["warp_matrix"])
+
+    def test_register_reference_stacks_when_the_registration_fails(self):
+        """Test that a failed registration gives the identity, with a warning."""
+        task = self.make_task()
+        with (
+            mock.patch(
+                "mpci.alignment.task.register_stacks",
+                side_effect=StackRegistrationError("no keypoints were matched on any plane"),
+            ),
+            self.assertLogs("mpci.alignment.task", "WARNING") as logs,
+        ):
+            result = task.register_reference_stacks(
+                task.data_loader.reference_stack.path(),
+                task.ensure_local_reference_session_reference_stack(),
+            )
+
+        np.testing.assert_array_equal(np.eye(3), result.params)
+        self.assertIn("registration failed", logs.output[0])
 
     def test_register_reference_stacks_pairs_planes_by_depth(self):
         """Test that each plane is registered onto the reference stack at its depth."""
         task = self.make_task()
         with mock.patch(
-            "mpci.alignment.task.register_stacks", return_value=(EuclideanTransform(), {})
+            "mpci.alignment.task.register_stacks",
+            return_value=(EuclideanTransform(), REGISTRATION_DETAILS),
         ) as register_mock:
             task.register_reference_stacks(
                 task.data_loader.reference_stack.path(),

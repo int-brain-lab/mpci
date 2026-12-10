@@ -4,8 +4,14 @@ import unittest
 
 import numpy as np
 from scipy.ndimage import gaussian_filter, shift
+from skimage.transform import EuclideanTransform
 
-from mpci.alignment.stack_registration import pair_planes_by_depth, register_stacks
+from mpci.alignment.stack_registration import (
+    StackRegistrationError,
+    overlap_mask,
+    pair_planes_by_depth,
+    register_stacks,
+)
 
 # the shift of the moving stack against the reference, in (row, column) pixels
 SHIFT = (3, -5)
@@ -58,6 +64,27 @@ class TestRegisterStacks(unittest.TestCase):
         )
         transform = register_stacks(planes, ref_planes)
         np.testing.assert_allclose(transform.translation, [-SHIFT[1], -SHIFT[0]], atol=0.5)
+
+    def test_register_stacks_without_keypoints(self):
+        flat = np.zeros((3, 200, 200))
+        with self.assertRaisesRegex(StackRegistrationError, "no keypoints"):
+            register_stacks(flat, flat)
+
+    def test_register_stacks_of_mismatched_planes(self):
+        """Keypoints match between any two planes, but few of them agree on one transform."""
+        moving, reference = shifted_stacks(noise=0.5, n_planes=4)
+        # every plane is paired with the next one, which has a pattern of its own
+        with self.assertRaisesRegex(StackRegistrationError, "inliers"):
+            register_stacks(moving[:-1], reference[1:])
+
+
+class TestOverlapMask(unittest.TestCase):
+    def test_overlap_mask(self):
+        # shifted right by 5 and up by 3 pixels, in (x, y)
+        mask = overlap_mask((20, 30), EuclideanTransform(translation=(5, -3)))
+        self.assertFalse(mask[:, :5].any())
+        self.assertFalse(mask[17:].any())
+        self.assertTrue(mask[:17, 5:].all())
 
 
 class TestPairPlanesByDepth(unittest.TestCase):

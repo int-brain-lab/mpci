@@ -16,7 +16,9 @@ The registration finds a single 2D transform for the whole stack, in pixel coord
 
 The returned transform maps coordinates of the moving stack onto the reference stack;
 `apply_transform` warps every plane with it, and `evaluate` scores an alignment by the
-normalized cross-correlation of each plane.
+normalized cross-correlation of each plane, within `overlap_mask` to leave out the pixels the
+warp has no data for. Where no transform can be found, because no keypoints match or fewer than
+`MIN_INLIERS` of the matches agree on one, `register_stacks` raises `StackRegistrationError`.
 
 The plotting functions are for inspection only: `inspect_registration_delta` animates one
 plane before and after the registration, with green/magenta composites and difference images,
@@ -43,6 +45,14 @@ from skimage.measure import ransac
 ##   ##   ##       ##    ##   ##        ##    ##    ##   ##   #########    ##     ##  ##     ## ##  ####
 ##    ##  ##       ##    ##   ##  ##    ##    ##    ##    ##  ##     ##    ##     ##  ##     ## ##   ###
 ##     ## ########  ######   ####  ######     ##    ##     ## ##     ##    ##    ####  #######  ##    ##
+
+
+# the fewest RANSAC inliers a transform is accepted from; the SP058 stacks give 1154 to 3365
+MIN_INLIERS = 100
+
+
+class StackRegistrationError(RuntimeError):
+    """No transform was found: no keypoints matched, or too few matches agree on a transform."""
 
 
 def _to_uint8(image: np.ndarray) -> np.ndarray:
@@ -77,6 +87,11 @@ def register_stacks(
     transform : skimage transform
         Maps moving coords -> reference coords.
         Use sktransform.warp(img, transform.inverse) to resample moving onto ref.
+
+    Raises
+    ------
+    StackRegistrationError
+        If no keypoints match on any plane, or RANSAC finds fewer than `MIN_INLIERS` inliers.
     """
     # if image_stack.shape != ref_image_stack.shape:
     #     image_stack = match_stack_shape(image_stack, ref_image_stack.shape)
@@ -112,6 +127,8 @@ def register_stacks(
         )
         z_indices_all.append(np.array([z for match in matches]))
 
+    if not source_points_all:
+        raise StackRegistrationError("no keypoints were matched on any plane")
     source_points = np.vstack(source_points_all)
     destination_points = np.vstack(destination_points_all)
     z_indices = np.hstack(z_indices_all)
@@ -129,6 +146,13 @@ def register_stacks(
         max_trials=2000,
         rng=rng,
     )
+    # RANSAC returns no inliers at all where it found no model
+    n_inliers = 0 if inliers is None else int(inliers.sum())
+    if n_inliers < MIN_INLIERS:
+        raise StackRegistrationError(
+            f"RANSAC found {n_inliers} inliers among {len(source_points)} keypoint matches, "
+            f"fewer than {MIN_INLIERS}"
+        )
     # print(f"{inliers.sum()}/{len(inliers)} inliers across all planes")
     if return_details:
         return model, {
@@ -188,6 +212,26 @@ def apply_transform(
             order=1,
         )
     return out
+
+
+def overlap_mask(shape: tuple[int, ...], transform: sktransform.ProjectiveTransform) -> np.ndarray:
+    """Return the pixels a plane warped by `apply_transform` has data in.
+
+    The warp fills the pixels it has no data for with zeros, and blends the pixels along their
+    border with them: both are left out.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        The (Y, X) shape of a plane.
+    transform : skimage transform
+        The transform the plane is warped with.
+
+    Returns
+    -------
+    ndarray of bool, shape (Y, X)
+    """
+    return apply_transform(np.ones((1, *shape), np.float32), transform)[0] > 0.999
 
 
 def match_stack_shape(stack, target_shape, order=1):
