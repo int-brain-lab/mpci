@@ -68,6 +68,15 @@ IBL_MESOSCOPE_DEFINITIONS = {
     "scanimage_dimensions": ("Y", "X"),
 }
 
+# the brain surface mesh of the projection atlas, which every surface point and brain normal
+# depends on. Pinned here rather than left to plane2brain's defaults, which change; its switches,
+# surface_fill_gaps and surface_dequantize, keep plane2brain's defaults
+PROJECTION_ATLAS_MESH = {
+    "surface_grid_um": 100,
+    "surface_smoothing_um": 100,
+    "mesh_method": "grid",
+}
+
 _logger = logging.getLogger(__name__)
 
 
@@ -140,7 +149,8 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         histology_atlas_resolution : {10, 25, 50}, optional
             Atlas resolution, in μm, used for histology-based MLAPDV lookups. Default is 25.
         projection_atlas_resolution : {10, 25, 50}, optional
-            Atlas resolution, in μm, used for the surface projection atlas. Default is 25.
+            Atlas resolution, in μm, used for the surface projection atlas. Default is 25. Its
+            surface mesh is set by `PROJECTION_ATLAS_MESH`.
         depth_below_surface_um : float, optional
             Depth below the brain surface, in µm, to place every FOV at, instead of the depth
             measured against the brain surface points. For sessions without usable points,
@@ -1548,7 +1558,7 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         )
         raw_imaging_meta = self.data_loader.raw_imaging_metadata.load()
 
-        atlas = ProjectionAtlas(res_um=self.projection_atlas_resolution)
+        atlas = ProjectionAtlas(res_um=self.projection_atlas_resolution, **PROJECTION_ATLAS_MESH)
 
         # establish a mapping between index, fov_name, roi_uuid
         # and depth (as read from the scanimage metadata)

@@ -1094,7 +1094,7 @@ class TestProcessing(AlignmentTestCase):
             return on_surface
 
         with (
-            mock.patch("mpci.alignment.task.ProjectionAtlas", return_value=atlas),
+            mock.patch("mpci.alignment.task.ProjectionAtlas", return_value=atlas) as atlas_class,
             mock.patch(
                 "mpci.alignment.task.project_onto_surface",
                 side_effect=lambda on_plane, atlas, normal: on_plane,
@@ -1113,6 +1113,8 @@ class TestProcessing(AlignmentTestCase):
                 }
                 | corrections
             )
+        # kept for the tests of how the atlas is built
+        self.atlas_class = atlas_class
         return projection, depths
 
     def assert_depths(self, projection, depths: list, expected: float) -> None:
@@ -1204,6 +1206,13 @@ class TestProcessing(AlignmentTestCase):
         task = self.make_task()
         with self.assertRaisesRegex(ValueError, "lateral_correct needs use_histology"):
             task.align_FOVs(use_histology=False, lateral_correct=True, tilt_correct=False)
+
+    def test_align_FOVs_pins_the_surface_mesh(self):
+        """Test that the atlas surface mesh is set by the task, not by plane2brain's defaults."""
+        self.align_without_corrections(self.make_task())
+        self.atlas_class.assert_called_once_with(
+            res_um=25, surface_grid_um=100, surface_smoothing_um=100, mesh_method="grid"
+        )
 
     def test_align_FOVs_writes_nothing_to_alyx(self):
         """Test that align_FOVs only computes, even on a task that registers."""
