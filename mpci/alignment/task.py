@@ -1374,10 +1374,11 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         """Work out which of the alignment's corrections this session's data supports.
 
         Each correction needs its own inputs, and an input that cannot be read, or that reads
-        back unusable, rules its correction out. The histology also needs the lateral
-        correction, which carries this session's pixels onto the reference session's image. What
-        comes back is exactly what `align_FOVs` takes, so that it can assume its inputs are there
-        rather than checking again.
+        back unusable, rules its correction out. The histology and the lateral correction go
+        together: the lateral correction carries this session's pixels onto the reference
+        session's image, which only the histology maps. What comes back is exactly what
+        `align_FOVs` takes, so that it can assume its inputs are there rather than checking
+        again.
 
         Returns
         -------
@@ -1425,11 +1426,12 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         # The shapes are read off the tif headers rather than by loading the pixels
         session_stack = self.data_loader.reference_stack
         reference_stack = self.reference_data_loader.reference_stack
+        stacks_register = False
         if session_stack.usable() and reference_stack.usable():
             shapes = (session_stack.shape(), reference_stack.shape())
-            corrections["lateral_correct"] = shapes[0][1:] == shapes[1][1:]
+            stacks_register = shapes[0][1:] == shapes[1][1:]
             _logger.debug("reference stack shapes: this session %s, reference session %s", *shapes)
-            if not corrections["lateral_correct"]:
+            if not stacks_register:
                 _logger.warning(
                     "no lateral correction: the planes of this session's reference stack %s "
                     "differ in shape from the reference session's %s",
@@ -1437,15 +1439,22 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                 )
 
         # the histology is a map of the reference session's reference image, so this session's
-        # pixels have to be carried over onto it first; for the reference session itself the
-        # lateral correction is the identity
+        # pixels have to be carried over onto it first, and the lateral correction is only of
+        # use for that; for the reference session itself the correction is the identity
         histology_usable = self.reference_data_loader.histology.usable()
         _logger.debug("reference session histology usable: %s", histology_usable)
-        corrections["use_histology"] = histology_usable and corrections["lateral_correct"]
-        if histology_usable and not corrections["use_histology"]:
+        corrections["use_histology"] = histology_usable and stacks_register
+        corrections["lateral_correct"] = corrections["use_histology"]
+        if histology_usable and not stacks_register:
             _logger.warning(
                 "the reference session's histology is not used without the lateral correction: "
                 "the FOVs of %s are placed by their geometry alone",
+                self.session_path,
+            )
+        elif stacks_register and not histology_usable:
+            _logger.info(
+                "no lateral correction without the histology: the FOVs of %s are placed by their "
+                "geometry alone",
                 self.session_path,
             )
 
@@ -1487,7 +1496,9 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             `use_histology` and `tilt_correct`.
         lateral_correct : bool
             If True, correct for the session-to-session lateral shift by registering this
-            session's reference stack onto the reference session's.
+            session's reference stack onto the reference session's. Needs `use_histology`: the
+            correction carries the pixels onto the reference session's reference image, which
+            only the histology maps.
         tilt_correct : bool
             If True, correct the apparent x/y/z shifts that the tilt between the imaging plane
             and the brain surface causes, which gives each pixel its own depth below the
@@ -1508,14 +1519,19 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         ------
         ValueError
             If `histology_3d` is set without `use_histology` or without `tilt_correct`; if
-            `tilt_correct` is set while the task was given `depth_below_surface_um`; if the task
-            was given no depth and the session has no brain surface points; or if its points are
-            invalid.
+            `lateral_correct` is set without `use_histology`; if `tilt_correct` is set while the
+            task was given `depth_below_surface_um`; if the task was given no depth and the
+            session has no brain surface points; or if its points are invalid.
         """
         if histology_3d and not use_histology:
             raise ValueError("histology_3d needs use_histology")
         if histology_3d and not tilt_correct:
             raise ValueError("histology_3d needs tilt_correct, for the surface normal and depth")
+        if lateral_correct and not use_histology:
+            raise ValueError(
+                "lateral_correct needs use_histology: it carries the pixels onto the reference "
+                "session's reference image, which only the histology maps"
+            )
         if tilt_correct and self.depth_below_surface_um is not None:
             raise ValueError(
                 "tilt_correct needs the brain surface points, which depth_below_surface_um "

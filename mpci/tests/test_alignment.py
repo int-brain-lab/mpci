@@ -647,6 +647,15 @@ class TestStaging(AlignmentTestCase):
         self.assertTrue(corrections["lateral_correct"])
         self.assertTrue(corrections["use_histology"])
 
+    def test_infer_possible_corrections_without_histology(self):
+        """Test that stacks of one shape without histology are not registered: no use for it."""
+        task = self.make_task()
+        # nothing is downloaded, so the reference session has no histology
+        with mock.patch.object(task, "ensure_local_reference_session_histology"):
+            corrections = task.infer_possible_corrections()
+        self.assertFalse(corrections["use_histology"])
+        self.assertFalse(corrections["lateral_correct"])
+
     def test_infer_possible_corrections_with_another_plane_count(self):
         """Test that stacks of different plane counts are registered, pairing planes by depth."""
         self.write_histology_file()
@@ -1058,7 +1067,8 @@ class TestProcessing(AlignmentTestCase):
         """Run `align_FOVs` with every correction off, against a stand-in atlas.
 
         The surface projection keeps each point where it is, and the step into the brain records
-        the depth it was given, so that a test can check which depths the FOVs got.
+        the depth it was given, so that a test can check which depths the FOVs got. With
+        `use_histology`, the histology is the synthetic one of `histology_mlapdv`.
 
         Parameters
         ----------
@@ -1090,6 +1100,9 @@ class TestProcessing(AlignmentTestCase):
                 side_effect=lambda on_plane, atlas, normal: on_plane,
             ),
             mock.patch("mpci.alignment.task.project_down_from_surface", side_effect=step_down),
+            mock.patch.object(
+                task, "load_histology_mlapdv", return_value=(histology_mlapdv(), None)
+            ),
         ):
             projection = task.align_FOVs(
                 **{
@@ -1162,11 +1175,13 @@ class TestProcessing(AlignmentTestCase):
         """Test that the reference session is taken as it is, as its own reference frame."""
         task = self.make_task(reference_session_path=self.session_path)
         with mock.patch.object(task, "register_reference_stacks") as register_mock:
-            corrected, _ = self.align_without_corrections(task, lateral_correct=True)
+            corrected, _ = self.align_without_corrections(
+                task, use_histology=True, lateral_correct=True
+            )
         register_mock.assert_not_called()
 
         # the same coordinates as without the correction
-        uncorrected, _ = self.align_without_corrections(task)
+        uncorrected, _ = self.align_without_corrections(task, use_histology=True)
         for index, in_brain in corrected.coordinates["in_brain"].items():
             np.testing.assert_array_equal(uncorrected.coordinates["in_brain"][index], in_brain)
 
@@ -1180,9 +1195,15 @@ class TestProcessing(AlignmentTestCase):
             ) as register_mock,
             mock.patch.object(task, "get_plane_depths_below_surface", return_value=plane_depths),
         ):
-            self.align_without_corrections(task, lateral_correct=True)
+            self.align_without_corrections(task, use_histology=True, lateral_correct=True)
         register_mock.assert_called_once()
         self.assertIs(plane_depths, register_mock.call_args.kwargs["plane_depths"])
+
+    def test_align_FOVs_lateral_correct_needs_use_histology(self):
+        """Test that the lateral correction can't run without the histology, which it serves."""
+        task = self.make_task()
+        with self.assertRaisesRegex(ValueError, "lateral_correct needs use_histology"):
+            task.align_FOVs(use_histology=False, lateral_correct=True, tilt_correct=False)
 
     def test_align_FOVs_writes_nothing_to_alyx(self):
         """Test that align_FOVs only computes, even on a task that registers."""
