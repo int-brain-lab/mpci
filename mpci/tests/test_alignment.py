@@ -330,13 +330,48 @@ class TestSetup(AlignmentTestCase):
         actual = set(dataset.identifiers[-1] for dataset in task.signature["input_files"])
         self.assertEqual(expected_inputs, actual)
         expected_outputs = {
-            "mpciMeanImage.brainLocationIds.npy",
-            "mpciMeanImage.mlapdv.npy",
+            "mpciMeanImage.brainLocationIds*.npy",
+            "mpciMeanImage.mlapdv*.npy",
             "_ibl_rawImagingData.meta.json",
             "referenceImage.meta.json",
         }
         actual = set(name for name, _, _ in task.signature["output_files"])
         self.assertEqual(expected_outputs, actual)
+        # only a HISTOLOGY run writes the reference stack metadata
+        required = {name: required for name, _, required in task.signature["output_files"]}
+        self.assertFalse(required["referenceImage.meta.json"])
+
+    def test_output_signature_matches_either_provenance(self):
+        """Test that the mean image outputs are found whichever provenance wrote them."""
+        task = self.make_task()
+        written = {
+            "HISTOLOGY": [
+                "mpciMeanImage.mlapdv.npy",
+                "mpciMeanImage.brainLocationIds_ccf_2017.npy",
+            ],
+            "ESTIMATE": [
+                "mpciMeanImage.mlapdv_estimate.npy",
+                "mpciMeanImage.brainLocationIds_ccf_2017_estimate.npy",
+            ],
+        }
+        mean_image_outputs = [
+            dataset
+            for dataset in task.output_files
+            if dataset.identifiers[-1].startswith("mpciMeanImage")
+        ]
+        self.assertEqual(2, len(mean_image_outputs))
+        fov_path = self.session_path / "alf" / "FOV_00"
+        for provenance, names in written.items():
+            with self.subTest(provenance=provenance):
+                shutil.rmtree(fov_path, ignore_errors=True)
+                fov_path.mkdir(parents=True)
+                for name in names:
+                    (fov_path / name).touch()
+                # ibllib's own matching, as it checks the outputs
+                for dataset in mean_image_outputs:
+                    ok, files, _ = dataset.find_files(self.session_path)
+                    self.assertTrue(ok)
+                    self.assertEqual(1, len(files))
 
     def test_fail_when_offline(self):
         one = mock_one()

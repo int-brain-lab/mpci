@@ -652,14 +652,18 @@ class MesoscopeFOVAlignment(MesoscopeTask):
                     unique=True,
                 ),  # TODO deal with the updating of the raw_imaging_metadata with the reference points
             ],
+            # the names carry the run's provenance, which is only known once `_run` has inferred
+            # the corrections: 'mpciMeanImage.mlapdv.npy' and
+            # 'mpciMeanImage.brainLocationIds_ccf_2017.npy' on a HISTOLOGY run, with an
+            # '_estimate' suffix on an ESTIMATE run. The patterns match either. Only a HISTOLOGY
+            # run writes the reference stack metadata, to record the craniotomy center
             "output_files": [
-                ("mpciMeanImage.brainLocationIds.npy", "alf/FOV_*", True),
-                ("mpciMeanImage.mlapdv.npy", "alf/FOV_*", True),
+                ("mpciMeanImage.brainLocationIds*.npy", "alf/FOV_*", True),
+                ("mpciMeanImage.mlapdv*.npy", "alf/FOV_*", True),
                 ("_ibl_rawImagingData.meta.json", self.device_collection, True),
-                ("referenceImage.meta.json", "raw_imaging_data_??/reference", True),
+                ("referenceImage.meta.json", "raw_imaging_data_??/reference", False),
             ],
         }
-        # TODO This should be updated to handle changes in provenance suffix and device collection
         return signature
 
     #
