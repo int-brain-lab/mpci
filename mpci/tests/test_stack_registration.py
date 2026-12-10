@@ -65,6 +65,11 @@ class TestRegisterStacks(unittest.TestCase):
         transform = register_stacks(planes, ref_planes)
         np.testing.assert_allclose(transform.translation, [-SHIFT[1], -SHIFT[0]], atol=0.5)
 
+    def test_register_stacks_with_another_plane_count(self):
+        moving, reference = shifted_stacks(noise=0.5)
+        with self.assertRaisesRegex(StackRegistrationError, "3 and 2 planes"):
+            register_stacks(moving, reference[:2])
+
     def test_register_stacks_without_keypoints(self):
         flat = np.zeros((3, 200, 200))
         with self.assertRaisesRegex(StackRegistrationError, "no keypoints"):

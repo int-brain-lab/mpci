@@ -91,13 +91,14 @@ def register_stacks(
     Raises
     ------
     StackRegistrationError
-        If no keypoints match on any plane, or RANSAC finds fewer than `MIN_INLIERS` inliers.
+        If the stacks differ in their number of planes, if no keypoints match on any plane, or
+        if RANSAC finds fewer than `MIN_INLIERS` inliers.
     """
-    # if image_stack.shape != ref_image_stack.shape:
-    #     image_stack = match_stack_shape(image_stack, ref_image_stack.shape)
-    # raise ValueError(
-    #     f"shape mismatch: {image_stack.shape} vs {ref_image_stack.shape}"
-    # )
+    if image_stack.shape[0] != ref_image_stack.shape[0]:
+        raise StackRegistrationError(
+            f"the stacks have {image_stack.shape[0]} and {ref_image_stack.shape[0]} planes, so "
+            "their planes can't be paired by index"
+        )
 
     orb = cv2.ORB_create(nfeatures=2000)
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)

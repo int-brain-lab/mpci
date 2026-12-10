@@ -199,6 +199,23 @@ def remove_surface_points(session_path: Path) -> None:
     path.write_text(json.dumps(meta))
 
 
+def write_reference_stack(session_path: Path, shape: tuple[int, int, int]) -> None:
+    """Replace a fixture session's reference stack with an empty one of another shape.
+
+    Parameters
+    ----------
+    session_path : pathlib.Path
+        Session written by `write_session_fixture`, whose reference stack is overwritten.
+    shape : tuple of int
+        The shape of the new stack, (Z, Y, X) as stored on disk.
+    """
+    tifffile.imwrite(
+        reference_meta_path(session_path).with_name("referenceImage.stack.tif"),
+        np.zeros(shape, dtype="int16"),
+        photometric="minisblack",
+    )
+
+
 def set_stack_zs(session_path: Path, zs: list[float]) -> None:
     """Rewrite the z positions of a fixture session's reference stack planes.
 
@@ -623,6 +640,33 @@ class TestStaging(AlignmentTestCase):
             sorted(p.name for p in self.reference_collection.iterdir()),
         )
 
+    def test_infer_possible_corrections_with_both_stacks(self):
+        """Test that stacks of one shape allow the lateral correction, and so the histology."""
+        self.write_histology_file()
+        corrections = self.make_task().infer_possible_corrections()
+        self.assertTrue(corrections["lateral_correct"])
+        self.assertTrue(corrections["use_histology"])
+
+    def test_infer_possible_corrections_with_another_plane_count(self):
+        """Test that stacks of different plane counts are registered, pairing planes by depth."""
+        self.write_histology_file()
+        write_reference_stack(self.ref_session_path, (N_STACK_PLANES + 2, *REF_STACK_SHAPE[1:]))
+        corrections = self.make_task().infer_possible_corrections()
+        self.assertTrue(corrections["lateral_correct"])
+        self.assertTrue(corrections["use_histology"])
+
+    def test_infer_possible_corrections_with_another_plane_shape(self):
+        """Test that planes of different shapes rule out the lateral correction and histology."""
+        self.write_histology_file()
+        planes, height, width = REF_STACK_SHAPE
+        write_reference_stack(self.ref_session_path, (planes, height + 2, width))
+        with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
+            corrections = self.make_task().infer_possible_corrections()
+        self.assertFalse(corrections["lateral_correct"])
+        self.assertFalse(corrections["use_histology"])
+        self.assertIn("differ in shape", logs.output[0])
+        self.assertIn("histology is not used without the lateral correction", logs.output[1])
+
     def test_missing_reference_stack_rules_out_the_lateral_correction(self):
         """Test that a reference session without its stack still runs, without the correction."""
         (self.reference_collection / "referenceImage.stack.tif").unlink()
@@ -880,6 +924,18 @@ class TestProcessing(AlignmentTestCase):
 
         np.testing.assert_array_equal(np.eye(3), result.params)
         self.assertIn("registration failed", logs.output[0])
+
+    def test_register_reference_stacks_with_another_plane_count(self):
+        """Test that stacks of different plane counts, without depths, give the identity."""
+        write_reference_stack(self.ref_session_path, (N_STACK_PLANES + 2, *REF_STACK_SHAPE[1:]))
+        task = self.make_task()
+        with self.assertLogs("mpci.alignment.task", "WARNING") as logs:
+            result = task.register_reference_stacks(
+                task.data_loader.reference_stack.path(),
+                task.ensure_local_reference_session_reference_stack(),
+            )
+        np.testing.assert_array_equal(np.eye(3), result.params)
+        self.assertIn(f"{N_STACK_PLANES} and {N_STACK_PLANES + 2} planes", logs.output[0])
 
     def test_register_reference_stacks_pairs_planes_by_depth(self):
         """Test that each plane is registered onto the reference stack at its depth."""

@@ -1374,8 +1374,10 @@ class MesoscopeFOVAlignment(MesoscopeTask):
         """Work out which of the alignment's corrections this session's data supports.
 
         Each correction needs its own inputs, and an input that cannot be read, or that reads
-        back unusable, rules its correction out. What comes back is exactly what `align_FOVs`
-        takes, so that it can assume its inputs are there rather than checking again.
+        back unusable, rules its correction out. The histology also needs the lateral
+        correction, which carries this session's pixels onto the reference session's image. What
+        comes back is exactly what `align_FOVs` takes, so that it can assume its inputs are there
+        rather than checking again.
 
         Returns
         -------
@@ -1418,23 +1420,34 @@ class MesoscopeFOVAlignment(MesoscopeTask):
             except MISSING_DATA_ERRORS as e:
                 _logger.warning("%s: %s: %s", ensure_local.__name__, type(e).__name__, e)
 
-        corrections["use_histology"] = self.reference_data_loader.histology.usable()
-        _logger.debug("reference session histology usable: %s", corrections["use_histology"])
-
-        # both stacks are registered onto one another, so they have to be usable and agree in
-        # shape; the shapes are read off the tif headers rather than by loading the pixels
+        # both stacks are registered onto one another, so they have to be usable and their
+        # planes of one shape; their plane counts may differ, as the planes are paired by depth.
+        # The shapes are read off the tif headers rather than by loading the pixels
         session_stack = self.data_loader.reference_stack
         reference_stack = self.reference_data_loader.reference_stack
         if session_stack.usable() and reference_stack.usable():
             shapes = (session_stack.shape(), reference_stack.shape())
-            corrections["lateral_correct"] = shapes[0] == shapes[1]
+            corrections["lateral_correct"] = shapes[0][1:] == shapes[1][1:]
             _logger.debug("reference stack shapes: this session %s, reference session %s", *shapes)
             if not corrections["lateral_correct"]:
                 _logger.warning(
-                    "no lateral correction: this session's reference stack is %s, the "
-                    "reference session's is %s",
+                    "no lateral correction: the planes of this session's reference stack %s "
+                    "differ in shape from the reference session's %s",
                     *shapes,
                 )
+
+        # the histology is a map of the reference session's reference image, so this session's
+        # pixels have to be carried over onto it first; for the reference session itself the
+        # lateral correction is the identity
+        histology_usable = self.reference_data_loader.histology.usable()
+        _logger.debug("reference session histology usable: %s", histology_usable)
+        corrections["use_histology"] = histology_usable and corrections["lateral_correct"]
+        if histology_usable and not corrections["use_histology"]:
+            _logger.warning(
+                "the reference session's histology is not used without the lateral correction: "
+                "the FOVs of %s are placed by their geometry alone",
+                self.session_path,
+            )
 
         for correction, possible in corrections.items():
             if not possible:
